@@ -92,7 +92,6 @@ substrate-build-script-utils = { workspace = true }
 
 [features]
 default = [
-	"paritydb",
 	"sql",
 	"txpool",
 	"rpc-binary-search-estimate",
@@ -104,10 +103,6 @@ rocksdb = [
 	"fc-db/rocksdb",
 	"fc-mapping-sync/rocksdb",
 	"fc-rpc/rocksdb",
-	"pq-template-runtime/with-rocksdb-weights",
-]
-paritydb = [
-	"pq-template-runtime/with-paritydb-weights",
 ]
 sql = [
 	"fc-db/sql",

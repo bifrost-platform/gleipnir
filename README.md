@@ -355,9 +355,11 @@ Its EIP-1559 hash is the transaction hash everywhere: the pool, the result of `e
 
 | Item | Gas | Template, ML-DSA-65 |
 |------|-----|--------------------:|
-| `txExtraGas(scheme)` | verify weight as gas + 16 per signature byte | 70,644 |
-| `initExtraGas(scheme)` | 16 per public-key byte + storage gas of the stored bytes | 390,461 |
-| `ecrecover` (`GatedECRecover`) | 3,000 + one storage read as gas when it recovers a signer | 3,400 |
+| `txExtraGas(scheme)` | verify weight as gas + 16 per signature byte | 117,744 |
+| `initExtraGas(scheme)` | 16 per public-key byte + storage gas of the stored bytes | 317,830 |
+| `ecrecover` (`GatedECRecover`) | 3,000 + one storage read as gas when it recovers a signer | 7,000 |
+
+The template uses bifrost's gas model: `RocksDbWeight`, 160 M gas per second of weight (6,250 ps per gas), a 60 M block gas limit, 146 storage gas per byte and no proof-size gas (`GasLimitPovSizeRatio = 0`, right for a solochain; a parachain sets it).
 
 Set the gas limit to `eth_estimateGas × margin + txExtraGas`, plus `initExtraGas` for a new account's transactions. Values depend on the chain's gas configuration: read them from the precompile instead of hard-coding them.
 
