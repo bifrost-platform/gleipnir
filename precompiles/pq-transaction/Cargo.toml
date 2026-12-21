@@ -1,0 +1,30 @@
+[package]
+name = "precompile-pq-transaction"
+version = "0.1.0"
+description = "EVM precompile for pallet-pq-transaction: the extra gas a post-quantum transaction pays."
+authors = { workspace = true }
+edition = { workspace = true }
+license = { workspace = true }
+repository = { workspace = true }
+
+[dependencies]
+# The precompile macro expands to fp_evm paths.
+fp-evm = { workspace = true }
+pallet-pq-transaction = { workspace = true }
+parity-scale-codec = { workspace = true }
+pq-signatures = { workspace = true }
+precompile-utils = { workspace = true }
+sp-core = { workspace = true }
+sp-std = { workspace = true }
+
+[features]
+default = ["std"]
+std = [
+	"fp-evm/std",
+	"pallet-pq-transaction/std",
+	"parity-scale-codec/std",
+	"pq-signatures/std",
+	"precompile-utils/std",
+	"sp-core/std",
+	"sp-std/std",
+]

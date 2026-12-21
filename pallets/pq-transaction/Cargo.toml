@@ -1,0 +1,61 @@
+[package]
+name = "pallet-pq-transaction"
+version = "0.1.0"
+description = "Transactions signed by post-quantum keys: Substrate transactions, and Ethereum transactions sent through eth_sendRawTransaction."
+authors = { workspace = true }
+edition = { workspace = true }
+license = { workspace = true }
+repository = { workspace = true }
+
+[dependencies]
+ethereum = { workspace = true }
+frame-support = { workspace = true }
+frame-system = { workspace = true }
+pallet-ethereum = { workspace = true }
+pallet-evm = { workspace = true }
+pallet-pq-account = { workspace = true }
+parity-scale-codec = { workspace = true }
+pq-signatures = { workspace = true }
+scale-info = { workspace = true }
+sp-api = { workspace = true }
+sp-core = { workspace = true }
+sp-io = { workspace = true }
+sp-runtime = { workspace = true }
+
+[dev-dependencies]
+fp-account = { workspace = true, features = ["std"] }
+pallet-balances = { workspace = true, features = ["std"] }
+pallet-timestamp = { workspace = true, features = ["std"] }
+rlp = { workspace = true, features = ["std"] }
+
+[features]
+default = ["std"]
+std = [
+	"ethereum/std",
+	"frame-support/std",
+	"frame-system/std",
+	"pallet-ethereum/std",
+	"pallet-evm/std",
+	"pallet-pq-account/std",
+	"parity-scale-codec/std",
+	"pq-signatures/std",
+	"scale-info/std",
+	"sp-api/std",
+	"sp-core/std",
+	"sp-io/std",
+	"sp-runtime/std",
+]
+try-runtime = [
+	"frame-support/try-runtime",
+	"pallet-ethereum/try-runtime",
+	"pallet-evm/try-runtime",
+	"pallet-pq-account/try-runtime",
+]
+runtime-benchmarks = [
+	"frame-support/runtime-benchmarks",
+	"frame-system/runtime-benchmarks",
+	"pallet-ethereum/runtime-benchmarks",
+	"pallet-evm/runtime-benchmarks",
+	"pallet-pq-account/runtime-benchmarks",
+	"sp-runtime/runtime-benchmarks",
+]

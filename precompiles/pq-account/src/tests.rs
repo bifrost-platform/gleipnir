@@ -1,0 +1,123 @@
+use crate::{PqAccountPrecompile, PqAccountPrecompileCall};
+use fp_account::AccountId20;
+use fp_evm::{Context, Precompile, PrecompileFailure};
+use frame_support::{construct_runtime, derive_impl, parameter_types, traits::ConstU64};
+use pallet_evm::IdentityAddressMapping;
+use pallet_pq_account::{PqAccountOf, PqPublicKeyOf};
+use pq_signatures::{testing::TestKey, PqScheme};
+use precompile_utils::testing::{decode_revert_message, Alice, MockHandle};
+use sp_core::{H160, U256};
+use sp_runtime::BuildStorage;
+
+construct_runtime!(
+	pub enum Test {
+		System: frame_system,
+		Balances: pallet_balances,
+		Timestamp: pallet_timestamp,
+		EVM: pallet_evm,
+		PqAccount: pallet_pq_account,
+	}
+);
+
+#[derive_impl(frame_system::config_preludes::TestDefaultConfig)]
+impl frame_system::Config for Test {
+	type Block = frame_system::mocking::MockBlock<Test>;
+	type AccountId = AccountId20;
+	type Lookup = sp_runtime::traits::IdentityLookup<AccountId20>;
+	type AccountData = pallet_balances::AccountData<u64>;
+}
+
+#[derive_impl(pallet_balances::config_preludes::TestDefaultConfig)]
+impl pallet_balances::Config for Test {
+	type Balance = u64;
+	type AccountStore = System;
+}
+
+impl pallet_timestamp::Config for Test {
+	type Moment = u64;
+	type OnTimestampSet = ();
+	type MinimumPeriod = ConstU64<1>;
+	type WeightInfo = ();
+}
+
+parameter_types! {
+	pub WeightPerGas: frame_support::weights::Weight =
+		frame_support::weights::Weight::from_parts(6_250, 0);
+	pub GasLimit: U256 = U256::from(10_000_000);
+}
+
+impl pallet_evm::Config for Test {
+	type AccountProvider = pallet_evm::FrameSystemAccountProvider<Self>;
+	type FeeCalculator = ();
+	type GasWeightMapping = pallet_evm::FixedGasWeightMapping<Self>;
+	type WeightPerGas = WeightPerGas;
+	type BlockHashMapping = pallet_evm::SubstrateBlockHashMapping<Self>;
+	type CallOrigin = pallet_evm::EnsureAddressRoot<AccountId20>;
+	type WithdrawOrigin = pallet_evm::EnsureAddressNever<AccountId20>;
+	type AddressMapping = IdentityAddressMapping;
+	type Currency = Balances;
+	type PrecompilesType = ();
+	type PrecompilesValue = ();
+	type ChainId = ConstU64<1>;
+	type BlockGasLimit = GasLimit;
+	type TransactionGasLimit = GasLimit;
+	type Runner = pallet_evm::runner::stack::Runner<Self>;
+	type OnChargeTransaction = ();
+	type OnCreate = ();
+	type FindAuthor = ();
+	type GasLimitPovSizeRatio = ();
+	type GasLimitStorageGrowthRatio = ();
+	type CreateOriginFilter = ();
+	type CreateInnerOriginFilter = ();
+	type FeelessCallFilter = ();
+	type Timestamp = Timestamp;
+	type WeightInfo = ();
+}
+
+impl pallet_pq_account::Config for Test {
+	type Currency = Balances;
+	type OnStorageCharge = ();
+	type StorageFeePerByte = ConstU64<0>;
+	type GovernanceOrigin = frame_system::EnsureRoot<AccountId20>;
+	type WeightInfo = ();
+}
+
+/// `registerKeys` with an ML-DSA Routine key of the mock handle's origin (`Alice`), run with the
+/// precompile's code at `0x0A00` and the call's own address `address`.
+fn register_keys_at(address: H160) -> Result<(), PrecompileFailure> {
+	let precompile = H160::from_low_u64_be(0x0A00);
+	let who = AccountId20::from(H160::from(Alice));
+	let key = TestKey::ml(1);
+	let pop = key.sign(&pallet_pq_account::Pallet::<Test>::pop_message(&who));
+	let mut handle = MockHandle::new(
+		precompile,
+		Context { address, caller: Alice.into(), apparent_value: U256::zero() },
+	);
+	handle.input = PqAccountPrecompileCall::<Test>::register_keys {
+		keys: vec![(1, 0, key.public().into(), pop.into())].into(),
+	}
+	.into();
+	<PqAccountPrecompile<Test> as Precompile>::execute(&mut handle).map(|_| ())
+}
+
+fn new_test_ext() -> sp_io::TestExternalities {
+	frame_system::GenesisConfig::<Test>::default().build_storage().unwrap().into()
+}
+
+#[test]
+fn key_changes_refuse_delegatecall() {
+	new_test_ext().execute_with(|| {
+		let who = AccountId20::from(H160::from(Alice));
+		// A contract at another address runs the precompile's code with `msg.sender` = Alice.
+		match register_keys_at(H160::repeat_byte(0xcc)) {
+			Err(PrecompileFailure::Revert { output, .. }) =>
+				assert_eq!(decode_revert_message(&output), b"PqAccount: no delegatecall"),
+			other => panic!("expected a revert, got {other:?}"),
+		}
+		assert!(PqAccountOf::<Test>::get(who).is_none());
+
+		// The same call made directly registers the key.
+		register_keys_at(H160::from_low_u64_be(0x0A00)).expect("direct call");
+		assert!(PqPublicKeyOf::<Test>::get(who, PqScheme::MlDsa65).is_some());
+	});
+}

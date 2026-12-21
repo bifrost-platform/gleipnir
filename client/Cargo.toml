@@ -1,0 +1,16 @@
+[package]
+name = "pq-account-client"
+version = "0.1.0"
+description = "Node-side support for post-quantum transactions: eth_sendRawTransaction accepts them."
+authors = { workspace = true }
+edition = { workspace = true }
+license = { workspace = true }
+repository = { workspace = true }
+
+[dependencies]
+fc-rpc = { workspace = true }
+pallet-pq-transaction = { workspace = true, features = ["std"] }
+pq-signatures = { workspace = true, features = ["std"] }
+sp-api = { workspace = true, features = ["default"] }
+sp-core = { workspace = true, features = ["default"] }
+sp-runtime = { workspace = true, features = ["default"] }
