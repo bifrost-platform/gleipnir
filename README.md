@@ -4,14 +4,14 @@
 
 **Post-quantum signatures for Substrate chains with a Frontier EVM.**<br/>Keep your Ethereum addresses. Plug in the signature schemes you choose.
 
-[![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE) [![Rust](https://img.shields.io/badge/rust-1.94-orange.svg)](rust-toolchain.toml) [![polkadot-sdk](https://img.shields.io/badge/polkadot--sdk-stable2611-E6007A.svg)](#dependencies) [![Status](https://img.shields.io/badge/status-experimental-red.svg)](#security)
+[![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE) [![Rust](https://img.shields.io/badge/rust-1.94-orange.svg)](rust-toolchain.toml) [![polkadot-sdk](https://img.shields.io/badge/polkadot--sdk-stable2611-E6007A.svg)](#dependencies) [![Status](https://img.shields.io/badge/status-work%20in%20progress-orange.svg)](#security)
 
 [Overview](#overview) • [Architecture](#architecture) • [Quick start](#quick-start) • [Integration](#integrating-into-a-runtime) • [Specification](#specification) • [Security](#security)
 
 </div>
 
 > [!WARNING]
-> **Experimental and unaudited.** The scheme implementations it ships with (RustCrypto `ml-dsa`, `slh-dsa`) are pre-1.0 and unaudited as well. Do not use it on a chain that holds real value before an independent security review.
+> **Work in progress, experimental and unaudited.** APIs, storage layouts and signed-message formats may still change, without migrations, before a first release. The scheme implementations it ships with (RustCrypto `ml-dsa`, `slh-dsa`) are pre-1.0 and unaudited as well. Do not use it on a chain that holds real value before an independent security review.
 
 ## Overview
 
@@ -399,9 +399,14 @@ A node using these crates must take polkadot-sdk and Frontier from the same sour
 ## Testing
 
 ```sh
-cargo test -p pallet-pq-account -p pallet-pq-transaction -p precompile-pq-account
+cargo test -p pq-signatures -p pallet-pq-account -p pallet-pq-transaction \
+  -p precompile-pq-account -p precompile-pq-verifier -p precompile-pq-transaction
 cargo test -p pallet-pq-account --features runtime-benchmarks   # benchmark tests
 ```
+
+## Contributing
+
+Issues and pull requests are welcome: see [CONTRIBUTING.md](.github/CONTRIBUTING.md). Report vulnerabilities privately, as [SECURITY.md](SECURITY.md) explains.
 
 ## License
 

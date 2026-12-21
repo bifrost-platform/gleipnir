@@ -1,0 +1,43 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_PROFILE_DEV_DEBUG: 0
+  SKIP_WASM_BUILD: 1
+
+jobs:
+  fmt:
+    name: Format
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install nightly --profile minimal --component rustfmt
+      - run: cargo +nightly fmt --all -- --check
+
+  test:
+    name: Test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: Swatinem/rust-cache@v2
+      - name: Test
+        run: >-
+          cargo test --locked
+          -p pq-signatures -p pallet-pq-account -p pallet-pq-transaction
+          -p precompile-pq-account -p precompile-pq-verifier -p precompile-pq-transaction
+      - name: Test the benchmarks
+        run: cargo test --locked -p pallet-pq-account --features runtime-benchmarks
+      - name: Check the template runtime
+        run: cargo check --locked -p pq-template-runtime

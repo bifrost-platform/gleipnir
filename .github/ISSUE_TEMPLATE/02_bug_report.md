@@ -3,6 +3,10 @@ name: Bug report
 about: Report a bug in pluggable-pq-signatures.
 
 ---
+### Version or commit
+
+{{replace this}}
+
 ### Expected behavior
 
 {{replace this}}
