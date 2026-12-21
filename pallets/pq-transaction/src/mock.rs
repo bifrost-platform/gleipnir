@@ -121,6 +121,8 @@ impl pallet_pq_account::Config for Test {
 	type OnStorageCharge = FeeHandler;
 	type StorageFeePerByte = ConstU64<FEE_PER_BYTE>;
 	type GovernanceOrigin = EnsureRoot<AccountId>;
+	type HasCode = pallet_pq_transaction::HasEvmCode<Test>;
+	type FreezeGuardians = ();
 	type WeightInfo = ();
 }
 

@@ -5,8 +5,8 @@ use pallet_evm::{
 use sp_core::H160;
 
 use pallet_evm_precompile_modexp::Modexp;
-use pallet_evm_precompile_simple::{ECRecover, Identity, Ripemd160, Sha256};
-use precompile_pq_account::PqAccountPrecompile;
+use pallet_evm_precompile_simple::{Identity, Ripemd160, Sha256};
+use precompile_pq_account::{GatedECRecover, PqAccountPrecompile};
 use precompile_pq_transaction::PqTransactionPrecompile;
 use precompile_pq_verifier::PqVerifierPrecompile;
 
@@ -42,14 +42,15 @@ where
 impl<R> PrecompileSet for FrontierPrecompiles<R>
 where
 	R: pallet_evm::Config,
+	GatedECRecover<R>: Precompile,
 	PqAccountPrecompile<R>: Precompile,
 	PqVerifierPrecompile<R>: Precompile,
 	PqTransactionPrecompile<R>: Precompile,
 {
 	fn execute(&self, handle: &mut impl PrecompileHandle) -> Option<PrecompileResult> {
 		match handle.code_address() {
-			// Ethereum precompiles :
-			a if a == hash(1) => Some(ECRecover::execute(handle)),
+			// Ethereum precompiles (`ecrecover` recovers nothing for a blocked ECDSA signer) :
+			a if a == hash(1) => Some(GatedECRecover::<R>::execute(handle)),
 			a if a == hash(2) => Some(Sha256::execute(handle)),
 			a if a == hash(3) => Some(Ripemd160::execute(handle)),
 			a if a == hash(4) => Some(Identity::execute(handle)),

@@ -21,6 +21,7 @@ A large enough quantum computer breaks ECDSA, and with it every account on an EV
 - 🆕 **PQ-only accounts.** An account can start from a PQ key alone; its first transaction creates it.
 - ⛓️ **Substrate and Ethereum transactions.** Sign extrinsics with a PQ key, or send PQ-signed transactions with `eth_sendRawTransaction`. They land in EVM blocks as standard EIP-1559 records with receipts and logs, so explorers, indexers and wallets keep working.
 - 🛡️ **Roles and recovery.** Routine keys sign transactions; an optional Recovery key, ideally of another scheme, only manages keys.
+- 🔒 **Turn ECDSA off.** An account can switch its own ECDSA off for good, and governance can switch it off for every account from a set block (the freeze). Its ECDSA transactions, EIP-7702 authorizations and `ecrecover` results then stop counting.
 - 🧩 **Any signature scheme.** Nothing outside one enum assumes an algorithm: keys, addresses, transactions and precompiles name a scheme by a one-byte ID. Adding a scheme is purely additive, and governance can switch off a broken one chain-wide.
 - 📜 **Contract verification.** `verify` and `verifyWithKey` precompiles, the PQ counterpart of `ecrecover`.
 - 💾 **Pay for what you store.** Key storage is charged in the fee or as EVM storage gas; no deposits to reclaim.
@@ -83,9 +84,9 @@ flowchart TB
 | Crate | Path | Role |
 |-------|------|------|
 | `pq-signatures` | [`primitives/pq-signatures`](primitives/pq-signatures) | Schemes and verification, signed-message domains, `pq_address`, the `0x50` envelope. No FRAME dependency, so wallets and SDKs can use it too. |
-| `pallet-pq-account` | [`pallets/pq-account`](pallets/pq-account) | Key registry: register, replace and remove keys, Routine and Recovery roles, scheme kill switch, message verification. EVM-agnostic. |
-| `pallet-pq-transaction` | [`pallets/pq-transaction`](pallets/pq-transaction) | PQ-signed transactions: the `VerifyPqSignature` extension, self-contained `transact`, first-transaction account creation, extra intrinsic gas, the `PqTransactionApi` runtime API. |
-| `precompile-pq-account` | [`precompiles/pq-account`](precompiles/pq-account) | Key management from the EVM: `registerKeys`, `setKey`, `removeKey`, `getAccount`, `getKey`. |
+| `pallet-pq-account` | [`pallets/pq-account`](pallets/pq-account) | Key registry: register, replace and remove keys, Routine and Recovery roles, scheme kill switch, message verification, ECDSA switch-off (`disable_ecdsa`, the freeze). EVM-agnostic. |
+| `pallet-pq-transaction` | [`pallets/pq-transaction`](pallets/pq-transaction) | PQ-signed transactions: the `VerifyPqSignature` extension, self-contained `transact`, first-transaction account creation, extra intrinsic gas, the `PqTransactionApi` runtime API. Refuses blocked ECDSA signers (`CheckEcdsaSigner`, `check_ethereum_self_contained`). |
+| `precompile-pq-account` | [`precompiles/pq-account`](precompiles/pq-account) | Key management from the EVM: `registerKeys`, `setKey`, `removeKey`, `disableEcdsa`, `getAccount`, `getKey`. `GatedECRecover`, the `ecrecover` that honours the ECDSA switch-off. |
 | `precompile-pq-verifier` | [`precompiles/pq-verifier`](precompiles/pq-verifier) | Signature checks for contracts: `verify`, `verifyWithKey`. |
 | `precompile-pq-transaction` | [`precompiles/pq-transaction`](precompiles/pq-transaction) | `txExtraGas`, `initExtraGas`: the extra gas a wallet adds to `eth_estimateGas`. |
 | `pq-account-client` | [`client`](client) | Node side: lets the Ethereum RPC and transaction pool accept PQ transactions. |
@@ -174,6 +175,8 @@ impl pallet_pq_account::Config for Runtime {
     type OnStorageCharge = ResolveTo<StorageChargeAccount, Balances>; // or () to burn it
     type StorageFeePerByte = PqStorageFeePerByte; // match the EVM's storage gas per byte
     type GovernanceOrigin = EnsureRoot<AccountId>;
+    type HasCode = pallet_pq_transaction::HasEvmCode<Runtime>; // EIP-7702 delegations
+    type FreezeGuardians = PqFreezeGuardians; // sudo key + governance members: need PQ keys first
     type WeightInfo = pallet_pq_account::weights::SubstrateWeight<Runtime>;
 }
 
@@ -185,9 +188,19 @@ impl pallet_pq_transaction::Config for Runtime {
 </details>
 
 <details open>
-<summary><b>2. Add the PQ extension pipeline</b></summary>
+<summary><b>2. Set up the extensions</b></summary>
 
-`VerifyPqSignature` must come first: it verifies the signature, which covers the extensions after it, and sets the signed origin for them. ECDSA transactions (version 0) are unchanged.
+Add `CheckEcdsaSigner` to your version-0 (ECDSA-signed) extensions. It carries no data, so the transaction format does not change; wallets see one more extension in the metadata.
+
+```rust
+pub type TxExtension = (
+    pallet_pq_transaction::CheckEcdsaSigner<Runtime>,
+    frame_system::CheckNonZeroSender<Runtime>,
+    // ... the rest of your version-0 extensions
+);
+```
+
+Then add the PQ pipeline. `VerifyPqSignature` must come first: it verifies the signature, which covers the extensions after it, and sets the signed origin for them.
 
 ```rust
 pub type TxExtensionV1 = sp_runtime::traits::PipelineAtVers<1, (
@@ -212,7 +225,8 @@ Route `PqTransaction` like `Ethereum` in every `SelfContainedCall` method, and c
 ```rust
 fn check_self_contained(&self) -> Option<Result<H160, TransactionValidityError>> {
     match self {
-        // Refuses ECDSA transactions that carry the PQ record tag.
+        // Refuses ECDSA transactions that carry the PQ record tag, come from a blocked
+        // account or carry its EIP-7702 authorization.
         RuntimeCall::Ethereum(call) => PqTransaction::check_ethereum_self_contained(call),
         RuntimeCall::PqTransaction(call) => call.check_self_contained(),
         _ => None,
@@ -220,7 +234,7 @@ fn check_self_contained(&self) -> Option<Result<H160, TransactionValidityError>>
 }
 ```
 
-> **Important:** skipping `check_ethereum_self_contained` lets an ECDSA transaction pose as a PQ transaction's record.
+> **Important:** skipping `check_ethereum_self_contained` lets an ECDSA transaction pose as a PQ transaction's record, and lets a blocked account keep sending ECDSA transactions.
 
 </details>
 
@@ -249,7 +263,7 @@ RuntimeCall::PqTransaction(call) => call.ethereum_transaction(),
 <details open>
 <summary><b>5. Register the precompiles</b></summary>
 
-Add `PqAccountPrecompile`, `PqVerifierPrecompile` and `PqTransactionPrecompile` to your precompile set at addresses of your choice. The template uses `0x0A00`, `0x0A01` and `0x0A02`.
+Add `PqAccountPrecompile`, `PqVerifierPrecompile` and `PqTransactionPrecompile` to your precompile set at addresses of your choice. The template uses `0x0A00`, `0x0A01` and `0x0A02`. Put `GatedECRecover` at address `1` in place of `ECRecover`.
 
 </details>
 
@@ -281,7 +295,7 @@ and require `pallet_pq_transaction::PqTransactionApi<Block>` from the runtime AP
 | Ethereum transaction | a Routine key | `"pq-account/eth-tx/v1" ‖ keccak256(0x50 ‖ RLP(envelope items without pqSignature))` |
 | Contract message | a Routine key, or any key for `verifyWithKey` | `"pq-account/msg/v1" ‖ hash` |
 
-A key-change `action` is `0x00 ‖ scheme ‖ role ‖ keccak256(publicKey)` to set a key and `0x01 ‖ scheme` to remove one.
+A key-change `action` is `0x00 ‖ scheme ‖ role ‖ keccak256(publicKey)` to set a key, `0x01 ‖ scheme` to remove one and `0x02` to turn ECDSA off.
 
 ### Keys and roles
 
@@ -299,6 +313,26 @@ address = keccak256("pq-account/address/v1" ‖ scheme ‖ publicKey)[12..32]
 ```
 
 The account's transactions carry `publicKey` until one of them creates it: in `VerifyPqSignature` on the Substrate path, as the envelope's 13th item on the Ethereum path. The signature covers the key, so no one else can attach it. The account starts with ECDSA disabled and that key as its Routine key.
+
+### Turning ECDSA off
+
+| | `disable_ecdsa` / `disableEcdsa` | `freeze_ecdsa` |
+|--|--|--|
+| Who | the account, with an `authSig` by any of its keys | `GovernanceOrigin` (root) |
+| Scope | that account | every account, from block `at` |
+| Refused when | the account has no PQ keys, or has EVM code (an EIP-7702 delegation: undelegate first) | `at` is not in the future, a freeze is already scheduled, or a `FreezeGuardians` account has no PQ keys |
+| Undo | none | none (a runtime upgrade can) |
+
+A blocked account's ECDSA-signed Substrate transactions (`CheckEcdsaSigner`, "Invalid signing address") and Ethereum transactions are refused, as is any Ethereum transaction carrying an EIP-7702 authorization it signed ("invalid sender"). `ecrecover` (`GatedECRecover`) returns nothing for its signatures, as for an invalid one, so contracts reject them: a forged `permit` moves nothing. Once the freeze is in effect, a Legacy account can no longer register keys either, since an ECDSA signature then proves nothing.
+
+Before scheduling the freeze:
+
+- **Accounts without PQ keys are locked** until the chain offers a recovery path (for example a proof of the wallet's seed); none is included here.
+- **The chain's own ECDSA checks are not covered.** Pallets that verify ECDSA signatures themselves (relayer or oracle messages, for example) keep accepting them until they move to PQ signatures.
+- **Contracts that rely on `ecrecover`** stop accepting signatures: multisig wallets, `permit`, off-chain orders. They need `verify` instead.
+- **Existing EIP-7702 delegations stay**, and their code keeps running when called.
+- **Keep the guardians' PQ keys until the freeze block.** `FreezeGuardians` is checked only when the freeze is scheduled: hand the sudo key or a governance seat to an account without PQ keys in between, and after the freeze it can sign nothing, not even the runtime upgrade that would undo it.
+- **Custodians and exchanges** must register keys for every address they keep, or move funds to PQ accounts.
 
 ### Ethereum envelope and block record
 
@@ -321,8 +355,9 @@ Its EIP-1559 hash is the transaction hash everywhere: the pool, the result of `e
 
 | Item | Gas | Template, ML-DSA-65 |
 |------|-----|--------------------:|
-| `txExtraGas(scheme)` | verify weight as gas + 16 per signature byte | 70,744 |
+| `txExtraGas(scheme)` | verify weight as gas + 16 per signature byte | 70,644 |
 | `initExtraGas(scheme)` | 16 per public-key byte + storage gas of the stored bytes | 390,461 |
+| `ecrecover` (`GatedECRecover`) | 3,000 + one storage read as gas when it recovers a signer | 3,400 |
 
 Set the gas limit to `eth_estimateGas × margin + txExtraGas`, plus `initExtraGas` for a new account's transactions. Values depend on the chain's gas configuration: read them from the precompile instead of hard-coding them.
 
@@ -337,7 +372,7 @@ cargo build --release -p pq-template-node --features runtime-benchmarks
   --output pallets/pq-account/src/weights.rs --template scripts/frame-weight-template.hbs
 ```
 
-`pallet-pq-transaction` has no weights of its own: it uses the registry's `verify_pq_signature`, plus one balance read and the account-creation writes.
+`pallet-pq-transaction` has no weights of its own: it uses the registry's `verify_pq_signature`, plus one balance read and the account-creation writes. `CheckEcdsaSigner` weighs two reads.
 
 ## Security
 
@@ -346,7 +381,8 @@ cargo build --release -p pq-template-node --features runtime-benchmarks
 - **Replay in contracts.** The `pq-account/msg/v1` prefix keeps contract signatures apart from transaction signatures, but binds them to no chain or contract. Put the chain ID, the contract's address and a nonce into `hash`. An EIP-712 digest does.
 - **Recovery keys.** If an account has no Recovery key and governance disables its only Routine scheme, the account can no longer change its keys. Register a Recovery key of a different scheme.
 - **Key changes from the EVM** require `msg.sender == tx.origin` and refuse `DELEGATECALL`, so a contract cannot change its caller's keys.
-- **Spam.** Cheap checks (lengths, key, nonce, balance) run before the signature is verified.
+- **Spam.** Cheap checks (lengths, key, nonce, balance) run before the signature is verified. An EIP-7702 transaction's authorizations are recovered only when there are at most 255 of them, its fee is at least the base fee and its sender can pay its gas limit; a refused one still costs a node up to 255 signer recoveries, as a geth pool spends on any EIP-7702 transaction.
+- **EIP-7702.** A transaction carrying an authorization by a blocked account is refused whole. EIP-7702 would skip just that authorization, which needs a change to the EVM.
 - **Reporting.** Report vulnerabilities privately, as [SECURITY.md](SECURITY.md) explains.
 
 ## Dependencies

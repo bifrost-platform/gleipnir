@@ -29,8 +29,9 @@ PqAccount constant PQ_ACCOUNT_CONTRACT = PqAccount(PQ_ACCOUNT_ADDRESS);
  *             "pq-account/auth/v1" || genesisHash (32 B) || account (20 B)
  *             || nonce (uint32, little-endian) || action
  *         where nonce is from getAccount and action is SCALE-encoded:
- *             set:    0x00 || scheme || role || keccak256(publicKey)
- *             remove: 0x01 || scheme
+ *             set:          0x00 || scheme || role || keccak256(publicKey)
+ *             remove:       0x01 || scheme
+ *             disableEcdsa: 0x02
  *         All signatures use the pure (non-prehash) mode with an empty context string.
  *
  *         Storage is charged as EVM storage gas for the bytes the call adds.
@@ -59,9 +60,14 @@ interface PqAccount {
     /// @dev Removes the caller's key of `scheme`.
     function removeKey(uint8 scheme, uint8 authScheme, bytes calldata authSig) external;
 
+    /// @dev Turns the caller's ECDSA off for good: its ECDSA transactions, EIP-7702
+    ///      authorizations and ecrecover results stop counting. Refused for an account with
+    ///      code (an EIP-7702 delegation): undelegate first.
+    function disableEcdsa(uint8 authScheme, bytes calldata authSig) external;
+
     /// @dev The account's keys as parallel arrays (empty for an account with none), whether
-    ///      ECDSA is disabled (true for an account that started with a PQ key) and the nonce
-    ///      the next authSig signs.
+    ///      it turned ECDSA off (true for an account that started with a PQ key; the chain-wide
+    ///      freeze is not counted here) and the nonce the next authSig signs.
     function getAccount(address account)
         external
         view

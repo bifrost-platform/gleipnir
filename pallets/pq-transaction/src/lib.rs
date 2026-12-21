@@ -23,9 +23,13 @@
 //! This pallet has no storage and no weights of its own: it reads and writes
 //! `pallet-pq-account`'s, and weighs a signature check with its `verify_pq_signature`.
 //!
+//! It also enforces `pallet-pq-account`'s ECDSA switch-off (`disable_ecdsa`, the freeze) on the
+//! transaction paths: [`CheckEcdsaSigner`] for ECDSA-signed Substrate transactions, and
+//! [`Pallet::check_ethereum_self_contained`] for Ethereum ones.
+//!
 //! A runtime must also route `pallet_ethereum`'s transactions through
-//! [`Pallet::check_ethereum_self_contained`], and implement [`PqTransactionApi`] for the node. See
-//! the repository's README.
+//! [`Pallet::check_ethereum_self_contained`], put [`CheckEcdsaSigner`] in its version-0
+//! extensions, and implement [`PqTransactionApi`] for the node. See the repository's README.
 
 extern crate alloc;
 
@@ -35,18 +39,18 @@ mod mock;
 #[cfg(test)]
 mod tests;
 
-pub use extension::VerifyPqSignature;
+pub use extension::{CheckEcdsaSigner, VerifyPqSignature};
 pub use pallet::*;
 
 use alloc::vec::Vec;
-use ethereum::{EIP1559Transaction, TransactionAction, TransactionV3};
+use ethereum::{AuthorizationListItem, EIP1559Transaction, TransactionAction, TransactionV3};
 use frame_support::{
 	dispatch::{DispatchInfo, PostDispatchInfo},
 	pallet_prelude::*,
-	traits::fungible::Inspect,
+	traits::{fungible::Inspect, Contains},
 };
 use frame_system::{pallet_prelude::*, CheckWeight};
-use pallet_evm::{GasWeightMapping, TransactionValidationError};
+use pallet_evm::{FeeCalculator, GasWeightMapping, TransactionValidationError};
 use pallet_pq_account::{
 	init_storage_bytes, DisabledSchemes, KeyRole, Pallet as PqAccount, PqAccountOf, PqPublicKeyOf,
 	WeightInfo,
@@ -423,18 +427,114 @@ where
 	OriginFor<T>: Into<Result<pallet_ethereum::RawOrigin, OriginFor<T>>>,
 	T::RuntimeCall: Dispatchable<Info = DispatchInfo, PostInfo = PostDispatchInfo>,
 {
-	/// `pallet_ethereum`'s `check_self_contained`, refusing an ECDSA transaction that carries a
-	/// PQ transaction's record signature, so a record always names its PQ signer. A runtime's
-	/// `SelfContainedCall::check_self_contained` must call this one for `RuntimeCall::Ethereum`.
+	/// `pallet_ethereum`'s `check_self_contained`, refusing an ECDSA transaction that:
+	/// - carries a PQ transaction's record signature, so a record always names its PQ signer;
+	/// - comes from an account whose ECDSA is blocked (`pallet_pq_account::Pallet::ecdsa_blocked`),
+	///   or carries an EIP-7702 authorization by one: `InvalidSignature`, which the RPC reports as
+	///   "invalid sender". The whole transaction is refused: EIP-7702 would skip only that
+	///   authorization, which needs a change to the EVM.
+	///
+	/// A runtime's `SelfContainedCall::check_self_contained` must call this one for
+	/// `RuntimeCall::Ethereum`.
 	pub fn check_ethereum_self_contained(
 		call: &pallet_ethereum::Call<T>,
 	) -> Option<Result<H160, TransactionValidityError>> {
-		if let pallet_ethereum::Call::transact { transaction } = call {
-			if Self::is_pq_record(transaction) {
-				return Some(Err(InvalidTransaction::BadSigner.into()));
-			}
+		let pallet_ethereum::Call::transact { transaction } = call else {
+			return call.check_self_contained();
+		};
+		if Self::is_pq_record(transaction) {
+			return Some(Err(InvalidTransaction::BadSigner.into()));
 		}
-		call.check_self_contained()
+		Some(call.check_self_contained()?.and_then(|from| {
+			Self::check_ecdsa_sender(from, transaction)?;
+			Ok(from)
+		}))
+	}
+
+	/// The ECDSA checks of [`Self::check_ethereum_self_contained`]. Recovering an authorization's
+	/// signer is a host call each, and `pallet_ethereum` validates the transaction only after
+	/// this, so first come the checks that bound the work: at most Frontier's 255 authorizations,
+	/// a fee of at least the base fee, and a sender who pays for a gas limit that covers the
+	/// authorizations' intrinsic gas.
+	fn check_ecdsa_sender(
+		from: H160,
+		transaction: &TransactionV3,
+	) -> Result<(), TransactionValidityError> {
+		let blocked = |address: H160| PqAccount::<T>::ecdsa_blocked(&T::AccountId::from(address));
+		let invalid_sender =
+			InvalidTransaction::Custom(TransactionValidationError::InvalidSignature as u8);
+		if blocked(from) {
+			return Err(invalid_sender.into());
+		}
+		let TransactionV3::EIP7702(transaction) = transaction else { return Ok(()) };
+		let authorizations = &transaction.authorization_list;
+		if authorizations.is_empty() {
+			return Ok(());
+		}
+		if authorizations.len() > MAX_AUTHORIZATIONS {
+			return Err(InvalidTransaction::Custom(
+				TransactionValidationError::AuthorizationListTooLarge as u8,
+			)
+			.into());
+		}
+		// Else a zero fee would make the balance check below free.
+		if transaction.max_fee_per_gas < <T as pallet_evm::Config>::FeeCalculator::min_gas_price().0
+		{
+			return Err(InvalidTransaction::Custom(
+				TransactionValidationError::GasPriceTooLow as u8,
+			)
+			.into());
+		}
+		let (account, _) = pallet_evm::Pallet::<T>::account_basic(&from);
+		let cost = transaction
+			.gas_limit
+			.saturating_mul(transaction.max_fee_per_gas)
+			.saturating_add(transaction.value);
+		if account.balance < cost {
+			return Err(InvalidTransaction::Payment.into());
+		}
+		let per_authorization = <T as pallet_evm::Config>::config().gas_per_empty_account_cost;
+		if transaction.gas_limit <
+			U256::from(per_authorization).saturating_mul(authorizations.len().into())
+		{
+			return Err(InvalidTransaction::Custom(
+				TransactionValidationError::GasLimitTooLow as u8,
+			)
+			.into());
+		}
+		if authorizations.iter().filter_map(authority).any(blocked) {
+			return Err(invalid_sender.into());
+		}
+		Ok(())
+	}
+}
+
+/// Frontier's limit on an EIP-7702 authorization list (`with_eip7702_authorization_list`).
+const MAX_AUTHORIZATIONS: usize = 255;
+
+/// The signer of an EIP-7702 authorization, or `None` if its signature is invalid (EIP-7702 then
+/// skips the authorization).
+fn authority(authorization: &AuthorizationListItem) -> Option<H160> {
+	let signature = authorization.signature()?;
+	let mut rsv = [0u8; 65];
+	rsv[..32].copy_from_slice(signature.r().as_bytes());
+	rsv[32..64].copy_from_slice(signature.s().as_bytes());
+	rsv[64] = signature.odd_y_parity() as u8;
+	let public =
+		sp_io::crypto::secp256k1_ecdsa_recover(&rsv, &authorization.authorization_message_hash().0)
+			.ok()?;
+	Some(H160::from(H256(sp_io::hashing::keccak_256(&public))))
+}
+
+/// `pallet_pq_account::Config::HasCode` for an EVM chain: the accounts with EVM code.
+pub struct HasEvmCode<T>(PhantomData<T>);
+
+impl<T: pallet_evm::Config> Contains<T::AccountId> for HasEvmCode<T>
+where
+	T::AccountId: Clone + Into<H160>,
+{
+	fn contains(who: &T::AccountId) -> bool {
+		pallet_evm::AccountCodes::<T>::contains_key(who.clone().into())
 	}
 }
 

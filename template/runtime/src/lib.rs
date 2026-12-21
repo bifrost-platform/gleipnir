@@ -112,10 +112,12 @@ pub type SignedBlock = generic::SignedBlock<Block>;
 /// BlockId type as expected by this runtime.
 pub type BlockId = generic::BlockId<Block>;
 
-/// The SignedExtension to the basic transaction logic.
+/// The SignedExtension to the basic transaction logic. `CheckEcdsaSigner` refuses these
+/// ECDSA-signed transactions once the signer's ECDSA is off; it carries no data.
 pub type SignedExtra = cumulus_pallet_weight_reclaim::StorageWeightReclaim<
 	Runtime,
 	(
+		pallet_pq_transaction::CheckEcdsaSigner<Runtime>,
 		frame_system::CheckNonZeroSender<Runtime>,
 		frame_system::CheckSpecVersion<Runtime>,
 		frame_system::CheckTxVersion<Runtime>,
@@ -500,12 +502,23 @@ impl frame_support::traits::TypedGet for PqStorageChargeAccount {
 	}
 }
 
+/// Must hold PQ keys before the ECDSA freeze: the sudo key (a chain with Council or a Technical
+/// Committee adds their members).
+pub struct PqFreezeGuardians;
+impl Get<Vec<AccountId>> for PqFreezeGuardians {
+	fn get() -> Vec<AccountId> {
+		pallet_sudo::Key::<Runtime>::get().into_iter().collect()
+	}
+}
+
 impl pallet_pq_account::Config for Runtime {
 	type Currency = Balances;
 	type OnStorageCharge =
 		frame_support::traits::tokens::imbalance::ResolveTo<PqStorageChargeAccount, Balances>;
 	type StorageFeePerByte = PqStorageFeePerByte;
 	type GovernanceOrigin = frame_system::EnsureRoot<AccountId>;
+	type HasCode = pallet_pq_transaction::HasEvmCode<Runtime>;
+	type FreezeGuardians = PqFreezeGuardians;
 	type WeightInfo = pallet_pq_account::weights::SubstrateWeight<Runtime>;
 }
 

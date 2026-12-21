@@ -1,6 +1,8 @@
 //! [`VerifyPqSignature`]: authorizes a general (extrinsic v5) transaction with a PQ key.
+//! [`CheckEcdsaSigner`]: refuses an ECDSA-signed transaction whose signer's ECDSA is blocked.
 
 use crate::{Config, Pallet};
+use core::marker::PhantomData;
 use frame_support::{
 	pallet_prelude::{TransactionSource, Weight},
 	traits::{Get, IsSubType, OriginTrait},
@@ -11,9 +13,10 @@ use pq_signatures::{slh_count, PqPublicKey, PqScheme, PqSignature};
 use scale_info::TypeInfo;
 use sp_io::hashing::blake2_256;
 use sp_runtime::{
+	impl_tx_ext_default,
 	traits::{
-		AsTransactionAuthorizedOrigin, DispatchInfoOf, DispatchOriginOf, Dispatchable, Implication,
-		PostDispatchInfoOf, TransactionExtension, ValidateResult,
+		AsSystemOriginSigner, AsTransactionAuthorizedOrigin, DispatchInfoOf, DispatchOriginOf,
+		Dispatchable, Implication, PostDispatchInfoOf, TransactionExtension, ValidateResult,
 	},
 	transaction_validity::{InvalidTransaction, TransactionValidityError, ValidTransaction},
 	DispatchResult,
@@ -116,7 +119,8 @@ where
 			call.is_sub_type(),
 			Some(
 				pallet_pq_account::Call::set_pq_key { .. } |
-					pallet_pq_account::Call::remove_pq_key { .. }
+					pallet_pq_account::Call::remove_pq_key { .. } |
+					pallet_pq_account::Call::disable_ecdsa { .. }
 			)
 		);
 		let init = Pallet::<T>::authorize_tx(
@@ -159,4 +163,65 @@ where
 		}
 		Ok(Weight::zero())
 	}
+}
+
+/// Refuses an ECDSA-signed transaction whose signer's ECDSA is blocked
+/// (`pallet_pq_account::Pallet::ecdsa_blocked`): the account turned ECDSA off, or the freeze is in
+/// effect. Put it in the runtime's version-0 extensions (the ECDSA-signed ones), never in the PQ
+/// pipeline. It carries no data, so the transaction format does not change.
+#[derive(Encode, Decode, DecodeWithMemTracking, Clone, Eq, PartialEq, TypeInfo)]
+#[scale_info(skip_type_params(T))]
+pub struct CheckEcdsaSigner<T: Config + Send + Sync>(PhantomData<T>);
+
+impl<T: Config + Send + Sync> CheckEcdsaSigner<T> {
+	pub fn new() -> Self {
+		Self(PhantomData)
+	}
+}
+
+impl<T: Config + Send + Sync> Default for CheckEcdsaSigner<T> {
+	fn default() -> Self {
+		Self::new()
+	}
+}
+
+impl<T: Config + Send + Sync> core::fmt::Debug for CheckEcdsaSigner<T> {
+	fn fmt(&self, f: &mut core::fmt::Formatter) -> core::fmt::Result {
+		write!(f, "CheckEcdsaSigner")
+	}
+}
+
+impl<T> TransactionExtension<<T as frame_system::Config>::RuntimeCall> for CheckEcdsaSigner<T>
+where
+	T: Config + Send + Sync,
+	<<T as frame_system::Config>::RuntimeCall as Dispatchable>::RuntimeOrigin:
+		AsSystemOriginSigner<T::AccountId> + Clone,
+{
+	const IDENTIFIER: &'static str = "CheckEcdsaSigner";
+	type Implicit = ();
+	type Val = ();
+	type Pre = ();
+
+	fn weight(&self, _call: &<T as frame_system::Config>::RuntimeCall) -> Weight {
+		// The freeze block and the signer's header.
+		<T as frame_system::Config>::DbWeight::get().reads(2)
+	}
+
+	fn validate(
+		&self,
+		origin: <<T as frame_system::Config>::RuntimeCall as Dispatchable>::RuntimeOrigin,
+		_call: &<T as frame_system::Config>::RuntimeCall,
+		_info: &DispatchInfoOf<<T as frame_system::Config>::RuntimeCall>,
+		_len: usize,
+		_: (),
+		_inherited_implication: &impl Implication,
+		_source: TransactionSource,
+	) -> ValidateResult<(), <T as frame_system::Config>::RuntimeCall> {
+		if origin.as_system_origin_signer().is_some_and(PqAccount::<T>::ecdsa_blocked) {
+			return Err(InvalidTransaction::BadSigner.into());
+		}
+		Ok((ValidTransaction::default(), (), origin))
+	}
+
+	impl_tx_ext_default!(<T as frame_system::Config>::RuntimeCall; prepare);
 }

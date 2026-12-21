@@ -8940,6 +8940,7 @@ dependencies = [
  "frame-system",
  "pallet-balances",
  "pallet-evm",
+ "pallet-evm-precompile-simple",
  "pallet-pq-account",
  "pallet-timestamp",
  "parity-scale-codec",

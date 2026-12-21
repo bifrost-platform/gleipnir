@@ -47,11 +47,15 @@ pub trait WeightInfo {
 	fn verify_pq_signature(s: u32, ) -> Weight;
 	fn charge_storage() -> Weight;
 	fn set_scheme_status() -> Weight;
+	fn disable_ecdsa(s: u32, ) -> Weight;
+	fn freeze_ecdsa(g: u32, ) -> Weight;
 }
 
 /// Weights for `pallet_pq_account` using the Substrate node and recommended hardware.
 pub struct SubstrateWeight<T>(PhantomData<T>);
 impl<T: frame_system::Config> WeightInfo for SubstrateWeight<T> {
+	/// Storage: `PqAccount::EcdsaFreezeAt` (r:1 w:0)
+	/// Proof: `PqAccount::EcdsaFreezeAt` (`max_values`: Some(1), `max_size`: Some(4), added: 499, mode: `MaxEncodedLen`)
 	/// Storage: `PqAccount::PqAccountOf` (r:1 w:1)
 	/// Proof: `PqAccount::PqAccountOf` (`max_values`: None, `max_size`: Some(51), added: 2526, mode: `MaxEncodedLen`)
 	/// Storage: `PqAccount::DisabledSchemes` (r:1 w:0)
@@ -66,13 +70,13 @@ impl<T: frame_system::Config> WeightInfo for SubstrateWeight<T> {
 		// Proof Size summary in bytes:
 		//  Measured:  `60`
 		//  Estimated: `3516`
-		// Minimum execution time: 319_000_000 picoseconds.
+		// Minimum execution time: 318_000_000 picoseconds.
 		Weight::from_parts(0, 3516)
 			// Standard Error: 0
-			.saturating_add(Weight::from_parts(332_000_000, 0).saturating_mul(m.into()))
+			.saturating_add(Weight::from_parts(355_000_000, 0).saturating_mul(m.into()))
 			// Standard Error: 0
-			.saturating_add(Weight::from_parts(1_056_000_000, 0).saturating_mul(s.into()))
-			.saturating_add(T::DbWeight::get().reads(3_u64))
+			.saturating_add(Weight::from_parts(1_079_000_000, 0).saturating_mul(s.into()))
+			.saturating_add(T::DbWeight::get().reads(4_u64))
 			.saturating_add(T::DbWeight::get().writes(1_u64))
 			.saturating_add(T::DbWeight::get().writes((1_u64).saturating_mul(m.into())))
 			.saturating_add(T::DbWeight::get().writes((1_u64).saturating_mul(s.into())))
@@ -90,10 +94,10 @@ impl<T: frame_system::Config> WeightInfo for SubstrateWeight<T> {
 		// Proof Size summary in bytes:
 		//  Measured:  `2197`
 		//  Estimated: `5464`
-		// Minimum execution time: 654_000_000 picoseconds.
-		Weight::from_parts(687_000_000, 5464)
+		// Minimum execution time: 641_000_000 picoseconds.
+		Weight::from_parts(673_000_000, 5464)
 			// Standard Error: 0
-			.saturating_add(Weight::from_parts(677_000_000, 0).saturating_mul(s.into()))
+			.saturating_add(Weight::from_parts(688_000_000, 0).saturating_mul(s.into()))
 			.saturating_add(T::DbWeight::get().reads(4_u64))
 			.saturating_add(T::DbWeight::get().writes(2_u64))
 	}
@@ -110,10 +114,10 @@ impl<T: frame_system::Config> WeightInfo for SubstrateWeight<T> {
 		// Proof Size summary in bytes:
 		//  Measured:  `2197`
 		//  Estimated: `5464`
-		// Minimum execution time: 332_000_000 picoseconds.
+		// Minimum execution time: 325_000_000 picoseconds.
 		Weight::from_parts(337_000_000, 5464)
 			// Standard Error: 0
-			.saturating_add(Weight::from_parts(704_000_000, 0).saturating_mul(s.into()))
+			.saturating_add(Weight::from_parts(715_000_000, 0).saturating_mul(s.into()))
 			.saturating_add(T::DbWeight::get().reads(4_u64))
 			.saturating_add(T::DbWeight::get().writes(2_u64))
 	}
@@ -128,10 +132,10 @@ impl<T: frame_system::Config> WeightInfo for SubstrateWeight<T> {
 		// Proof Size summary in bytes:
 		//  Measured:  `2143`
 		//  Estimated: `5464`
-		// Minimum execution time: 321_000_000 picoseconds.
-		Weight::from_parts(328_000_000, 5464)
+		// Minimum execution time: 312_000_000 picoseconds.
+		Weight::from_parts(330_000_000, 5464)
 			// Standard Error: 0
-			.saturating_add(Weight::from_parts(709_000_000, 0).saturating_mul(s.into()))
+			.saturating_add(Weight::from_parts(712_000_000, 0).saturating_mul(s.into()))
 			.saturating_add(T::DbWeight::get().reads(3_u64))
 	}
 	/// Storage: `BaseFee::BaseFeePerGas` (r:1 w:0)
@@ -158,10 +162,52 @@ impl<T: frame_system::Config> WeightInfo for SubstrateWeight<T> {
 			.saturating_add(T::DbWeight::get().reads(1_u64))
 			.saturating_add(T::DbWeight::get().writes(1_u64))
 	}
+	/// Storage: `PqAccount::PqAccountOf` (r:1 w:1)
+	/// Proof: `PqAccount::PqAccountOf` (`max_values`: None, `max_size`: Some(51), added: 2526, mode: `MaxEncodedLen`)
+	/// Storage: `EVM::AccountCodes` (r:1 w:0)
+	/// Proof: `EVM::AccountCodes` (`max_values`: None, `max_size`: None, mode: `Measured`)
+	/// Storage: `PqAccount::DisabledSchemes` (r:1 w:0)
+	/// Proof: `PqAccount::DisabledSchemes` (`max_values`: Some(1), `max_size`: Some(17), added: 512, mode: `MaxEncodedLen`)
+	/// Storage: `PqAccount::PqPublicKeyOf` (r:1 w:0)
+	/// Proof: `PqAccount::PqPublicKeyOf` (`max_values`: None, `max_size`: Some(1999), added: 4474, mode: `MaxEncodedLen`)
+	/// Storage: `System::BlockHash` (r:1 w:0)
+	/// Proof: `System::BlockHash` (`max_values`: None, `max_size`: Some(44), added: 2519, mode: `MaxEncodedLen`)
+	/// The range of component `s` is `[0, 1]`.
+	fn disable_ecdsa(s: u32, ) -> Weight {
+		// Proof Size summary in bytes:
+		//  Measured:  `2322`
+		//  Estimated: `5787`
+		// Minimum execution time: 333_000_000 picoseconds.
+		Weight::from_parts(348_000_000, 5787)
+			// Standard Error: 0
+			.saturating_add(Weight::from_parts(725_000_000, 0).saturating_mul(s.into()))
+			.saturating_add(T::DbWeight::get().reads(5_u64))
+			.saturating_add(T::DbWeight::get().writes(1_u64))
+	}
+	/// Storage: `PqAccount::EcdsaFreezeAt` (r:1 w:1)
+	/// Proof: `PqAccount::EcdsaFreezeAt` (`max_values`: Some(1), `max_size`: Some(4), added: 499, mode: `MaxEncodedLen`)
+	/// Storage: `PqAccount::PqAccountOf` (r:100 w:0)
+	/// Proof: `PqAccount::PqAccountOf` (`max_values`: None, `max_size`: Some(51), added: 2526, mode: `MaxEncodedLen`)
+	/// The range of component `g` is `[0, 100]`.
+	fn freeze_ecdsa(g: u32, ) -> Weight {
+		// Proof Size summary in bytes:
+		//  Measured:  `6 + g * (50 ±0)`
+		//  Estimated: `1489 + g * (2526 ±0)`
+		// Minimum execution time: 2_000_000 picoseconds.
+		Weight::from_parts(3_000_000, 1489)
+			// Standard Error: 0
+			.saturating_add(Weight::from_parts(2_200_000, 0).saturating_mul(g.into()))
+			.saturating_add(T::DbWeight::get().reads(1_u64))
+			.saturating_add(T::DbWeight::get().reads((1_u64).saturating_mul(g.into())))
+			.saturating_add(T::DbWeight::get().writes(1_u64))
+			.saturating_add(Weight::from_parts(0, 2526).saturating_mul(g.into()))
+	}
 }
 
 // For backwards compatibility and tests.
 impl WeightInfo for () {
+	/// Storage: `PqAccount::EcdsaFreezeAt` (r:1 w:0)
+	/// Proof: `PqAccount::EcdsaFreezeAt` (`max_values`: Some(1), `max_size`: Some(4), added: 499, mode: `MaxEncodedLen`)
 	/// Storage: `PqAccount::PqAccountOf` (r:1 w:1)
 	/// Proof: `PqAccount::PqAccountOf` (`max_values`: None, `max_size`: Some(51), added: 2526, mode: `MaxEncodedLen`)
 	/// Storage: `PqAccount::DisabledSchemes` (r:1 w:0)
@@ -176,13 +222,13 @@ impl WeightInfo for () {
 		// Proof Size summary in bytes:
 		//  Measured:  `60`
 		//  Estimated: `3516`
-		// Minimum execution time: 319_000_000 picoseconds.
+		// Minimum execution time: 318_000_000 picoseconds.
 		Weight::from_parts(0, 3516)
 			// Standard Error: 0
-			.saturating_add(Weight::from_parts(332_000_000, 0).saturating_mul(m.into()))
+			.saturating_add(Weight::from_parts(355_000_000, 0).saturating_mul(m.into()))
 			// Standard Error: 0
-			.saturating_add(Weight::from_parts(1_056_000_000, 0).saturating_mul(s.into()))
-			.saturating_add(RocksDbWeight::get().reads(3_u64))
+			.saturating_add(Weight::from_parts(1_079_000_000, 0).saturating_mul(s.into()))
+			.saturating_add(RocksDbWeight::get().reads(4_u64))
 			.saturating_add(RocksDbWeight::get().writes(1_u64))
 			.saturating_add(RocksDbWeight::get().writes((1_u64).saturating_mul(m.into())))
 			.saturating_add(RocksDbWeight::get().writes((1_u64).saturating_mul(s.into())))
@@ -200,10 +246,10 @@ impl WeightInfo for () {
 		// Proof Size summary in bytes:
 		//  Measured:  `2197`
 		//  Estimated: `5464`
-		// Minimum execution time: 654_000_000 picoseconds.
-		Weight::from_parts(687_000_000, 5464)
+		// Minimum execution time: 641_000_000 picoseconds.
+		Weight::from_parts(673_000_000, 5464)
 			// Standard Error: 0
-			.saturating_add(Weight::from_parts(677_000_000, 0).saturating_mul(s.into()))
+			.saturating_add(Weight::from_parts(688_000_000, 0).saturating_mul(s.into()))
 			.saturating_add(RocksDbWeight::get().reads(4_u64))
 			.saturating_add(RocksDbWeight::get().writes(2_u64))
 	}
@@ -220,10 +266,10 @@ impl WeightInfo for () {
 		// Proof Size summary in bytes:
 		//  Measured:  `2197`
 		//  Estimated: `5464`
-		// Minimum execution time: 332_000_000 picoseconds.
+		// Minimum execution time: 325_000_000 picoseconds.
 		Weight::from_parts(337_000_000, 5464)
 			// Standard Error: 0
-			.saturating_add(Weight::from_parts(704_000_000, 0).saturating_mul(s.into()))
+			.saturating_add(Weight::from_parts(715_000_000, 0).saturating_mul(s.into()))
 			.saturating_add(RocksDbWeight::get().reads(4_u64))
 			.saturating_add(RocksDbWeight::get().writes(2_u64))
 	}
@@ -238,10 +284,10 @@ impl WeightInfo for () {
 		// Proof Size summary in bytes:
 		//  Measured:  `2143`
 		//  Estimated: `5464`
-		// Minimum execution time: 321_000_000 picoseconds.
-		Weight::from_parts(328_000_000, 5464)
+		// Minimum execution time: 312_000_000 picoseconds.
+		Weight::from_parts(330_000_000, 5464)
 			// Standard Error: 0
-			.saturating_add(Weight::from_parts(709_000_000, 0).saturating_mul(s.into()))
+			.saturating_add(Weight::from_parts(712_000_000, 0).saturating_mul(s.into()))
 			.saturating_add(RocksDbWeight::get().reads(3_u64))
 	}
 	/// Storage: `BaseFee::BaseFeePerGas` (r:1 w:0)
@@ -267,5 +313,45 @@ impl WeightInfo for () {
 		Weight::from_parts(5_000_000, 1502)
 			.saturating_add(RocksDbWeight::get().reads(1_u64))
 			.saturating_add(RocksDbWeight::get().writes(1_u64))
+	}
+	/// Storage: `PqAccount::PqAccountOf` (r:1 w:1)
+	/// Proof: `PqAccount::PqAccountOf` (`max_values`: None, `max_size`: Some(51), added: 2526, mode: `MaxEncodedLen`)
+	/// Storage: `EVM::AccountCodes` (r:1 w:0)
+	/// Proof: `EVM::AccountCodes` (`max_values`: None, `max_size`: None, mode: `Measured`)
+	/// Storage: `PqAccount::DisabledSchemes` (r:1 w:0)
+	/// Proof: `PqAccount::DisabledSchemes` (`max_values`: Some(1), `max_size`: Some(17), added: 512, mode: `MaxEncodedLen`)
+	/// Storage: `PqAccount::PqPublicKeyOf` (r:1 w:0)
+	/// Proof: `PqAccount::PqPublicKeyOf` (`max_values`: None, `max_size`: Some(1999), added: 4474, mode: `MaxEncodedLen`)
+	/// Storage: `System::BlockHash` (r:1 w:0)
+	/// Proof: `System::BlockHash` (`max_values`: None, `max_size`: Some(44), added: 2519, mode: `MaxEncodedLen`)
+	/// The range of component `s` is `[0, 1]`.
+	fn disable_ecdsa(s: u32, ) -> Weight {
+		// Proof Size summary in bytes:
+		//  Measured:  `2322`
+		//  Estimated: `5787`
+		// Minimum execution time: 333_000_000 picoseconds.
+		Weight::from_parts(348_000_000, 5787)
+			// Standard Error: 0
+			.saturating_add(Weight::from_parts(725_000_000, 0).saturating_mul(s.into()))
+			.saturating_add(RocksDbWeight::get().reads(5_u64))
+			.saturating_add(RocksDbWeight::get().writes(1_u64))
+	}
+	/// Storage: `PqAccount::EcdsaFreezeAt` (r:1 w:1)
+	/// Proof: `PqAccount::EcdsaFreezeAt` (`max_values`: Some(1), `max_size`: Some(4), added: 499, mode: `MaxEncodedLen`)
+	/// Storage: `PqAccount::PqAccountOf` (r:100 w:0)
+	/// Proof: `PqAccount::PqAccountOf` (`max_values`: None, `max_size`: Some(51), added: 2526, mode: `MaxEncodedLen`)
+	/// The range of component `g` is `[0, 100]`.
+	fn freeze_ecdsa(g: u32, ) -> Weight {
+		// Proof Size summary in bytes:
+		//  Measured:  `6 + g * (50 ±0)`
+		//  Estimated: `1489 + g * (2526 ±0)`
+		// Minimum execution time: 2_000_000 picoseconds.
+		Weight::from_parts(3_000_000, 1489)
+			// Standard Error: 0
+			.saturating_add(Weight::from_parts(2_200_000, 0).saturating_mul(g.into()))
+			.saturating_add(RocksDbWeight::get().reads(1_u64))
+			.saturating_add(RocksDbWeight::get().reads((1_u64).saturating_mul(g.into())))
+			.saturating_add(RocksDbWeight::get().writes(1_u64))
+			.saturating_add(Weight::from_parts(0, 2526).saturating_mul(g.into()))
 	}
 }

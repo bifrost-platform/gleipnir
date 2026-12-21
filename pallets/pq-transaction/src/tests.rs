@@ -4,7 +4,7 @@ use frame_support::{
 	dispatch::{DispatchResult, DispatchResultWithPostInfo},
 };
 use pallet_pq_account::{
-	Event, KeyRole, NewPqKey, PqAccountOf, PqPublicKeyOf, PqScheme, WeightInfo,
+	AuthAction, Event, KeyRole, NewPqKey, PqAccountOf, PqPublicKeyOf, PqScheme, WeightInfo,
 };
 use sp_core::H256;
 use sp_runtime::DispatchError;
@@ -152,6 +152,51 @@ mod pq_transactions {
 				auth_sig: Default::default(),
 			});
 			assert_eq!(validate(&signed(ALICE, &slh, &manage, 0), &manage), Ok(Some(ALICE)));
+			let disable = RuntimeCall::PqAccount(pallet_pq_account::Call::disable_ecdsa {
+				auth_scheme: SlhDsaSha2_192s,
+				auth_sig: Default::default(),
+			});
+			assert_eq!(validate(&signed(ALICE, &slh, &disable, 0), &disable), Ok(Some(ALICE)));
+		});
+	}
+
+	#[test]
+	fn ecdsa_transactions_stop_once_ecdsa_is_blocked() {
+		new_test_ext().execute_with(|| {
+			let ext = crate::CheckEcdsaSigner::<Test>::new();
+			let call = remark();
+			let validate_ecdsa = |origin: RuntimeOrigin| {
+				ext.validate_only(
+					origin,
+					&call,
+					&call.get_dispatch_info(),
+					0,
+					TransactionSource::External,
+					0,
+				)
+				.map(|_| ())
+			};
+			let bad_signer = Err(InvalidTransaction::BadSigner.into());
+			let k = TestKey::ml(1);
+			assert_ok!(register(ALICE, vec![new_key(ALICE, &k, Routine)]));
+			// A Hybrid account still signs with ECDSA.
+			assert_ok!(validate_ecdsa(RuntimeOrigin::signed(ALICE)));
+
+			let sig = k.sign(&PqAccount::auth_message(&ALICE, 0, &AuthAction::DisableEcdsa));
+			assert_ok!(PqAccount::disable_ecdsa(
+				RuntimeOrigin::signed(ALICE),
+				MlDsa65,
+				sig.try_into().unwrap()
+			));
+			assert_eq!(validate_ecdsa(RuntimeOrigin::signed(ALICE)), bad_signer);
+			assert_ok!(validate_ecdsa(RuntimeOrigin::signed(BOB)));
+			// Its PQ transactions still go through.
+			assert_eq!(validate(&signed(ALICE, &k, &call, 0), &call), Ok(Some(ALICE)));
+
+			// The freeze stops every ECDSA signer.
+			assert_ok!(PqAccount::freeze_ecdsa(RuntimeOrigin::root(), 2));
+			System::set_block_number(2);
+			assert_eq!(validate_ecdsa(RuntimeOrigin::signed(BOB)), bad_signer);
 		});
 	}
 
@@ -365,21 +410,24 @@ mod eth_transactions {
 	use super::*;
 	use crate::Call;
 	use ethereum::{
-		eip1559::TransactionSignature, EIP1559Transaction, TransactionAction, TransactionV3,
+		eip1559::TransactionSignature, eip2930::MalleableTransactionSignature,
+		AuthorizationListItem, EIP1559Transaction, EIP1559TransactionMessage, EIP7702Transaction,
+		EIP7702TransactionMessage, TransactionAction, TransactionV3,
 	};
-	use frame_support::dispatch::GetDispatchInfo;
+	use frame_support::{dispatch::GetDispatchInfo, traits::fungible::Mutate};
 	use pallet_evm::{GasWeightMapping, TransactionValidationError};
+	use pallet_pq_account::PqAccountInfo;
 	use parity_scale_codec::Encode;
 	use pq_signatures::eth;
-	use sp_core::{H160, U256};
+	use sp_core::{ecdsa, Pair, H160, U256};
 	use sp_runtime::{
 		traits::Dispatchable,
 		transaction_validity::{InvalidTransaction, TransactionValidityError},
 	};
 
 	/// The expected `txExtraGas`: verify weight / 6,250 ps per gas + 16 gas per signature byte.
-	const ML_EXTRA_GAS: u64 = 64_480 + 52_944;
-	const SLH_EXTRA_GAS: u64 = 177_920 + 259_584;
+	const ML_EXTRA_GAS: u64 = 64_800 + 52_944;
+	const SLH_EXTRA_GAS: u64 = 178_720 + 259_584;
 	const GAS_LIMIT: u64 = 200_000;
 	const VALUE: u64 = 1_000;
 
@@ -452,6 +500,146 @@ mod eth_transactions {
 		let key = TestKey::ml(1);
 		assert_ok!(register(who, vec![new_key(who, &key, Routine)]));
 		key
+	}
+
+	/// A key pair and its address, for ECDSA-signed Ethereum transactions.
+	fn ecdsa_account(seed: u8) -> (ecdsa::Pair, H160) {
+		let pair = ecdsa::Pair::from_seed(&[seed; 32]);
+		let address = AccountId20::from(pair.public()).into();
+		(pair, address)
+	}
+
+	/// `(odd_y_parity, r, s)` of `pair`'s signature over `hash`.
+	fn ecdsa_sign(pair: &ecdsa::Pair, hash: H256) -> (bool, H256, H256) {
+		let sig = pair.sign_prehashed(&hash.0);
+		let sig: &[u8] = sig.as_ref();
+		(sig[64] == 1, H256::from_slice(&sig[..32]), H256::from_slice(&sig[32..64]))
+	}
+
+	fn ecdsa_signature(pair: &ecdsa::Pair, hash: H256) -> TransactionSignature {
+		let (odd_y_parity, r, s) = ecdsa_sign(pair, hash);
+		TransactionSignature::new(odd_y_parity, r, s).unwrap()
+	}
+
+	/// An ECDSA-signed transfer, as `eth_sendRawTransaction` hands it to `pallet_ethereum`.
+	fn ecdsa_transfer(pair: &ecdsa::Pair) -> pallet_ethereum::Call<Test> {
+		let mut tx = transfer(ALICE, MlDsa65);
+		tx.signature = ecdsa_signature(pair, EIP1559TransactionMessage::from(tx.clone()).hash());
+		pallet_ethereum::Call::transact { transaction: TransactionV3::EIP1559(tx) }
+	}
+
+	/// An EIP-7702 authorization by `pair`.
+	fn authorization(pair: &ecdsa::Pair) -> AuthorizationListItem {
+		let mut item = AuthorizationListItem {
+			chain_id: CHAIN_ID,
+			address: H160::repeat_byte(0xde),
+			nonce: U256::zero(),
+			signature: MalleableTransactionSignature {
+				odd_y_parity: false,
+				r: H256::zero(),
+				s: H256::zero(),
+			},
+		};
+		let (odd_y_parity, r, s) = ecdsa_sign(pair, item.authorization_message_hash());
+		item.signature = MalleableTransactionSignature { odd_y_parity, r, s };
+		item
+	}
+
+	/// An EIP-7702 transaction by `sender` carrying `authorizations`.
+	fn delegation(
+		sender: &ecdsa::Pair,
+		authorizations: Vec<AuthorizationListItem>,
+	) -> pallet_ethereum::Call<Test> {
+		delegation_with(sender, authorizations, |_| {})
+	}
+
+	/// [`delegation`], with `edit` applied before signing.
+	fn delegation_with(
+		sender: &ecdsa::Pair,
+		authorizations: Vec<AuthorizationListItem>,
+		edit: impl FnOnce(&mut EIP7702Transaction),
+	) -> pallet_ethereum::Call<Test> {
+		let mut tx = EIP7702Transaction {
+			chain_id: CHAIN_ID,
+			nonce: U256::zero(),
+			max_priority_fee_per_gas: U256::zero(),
+			max_fee_per_gas: GAS_PRICE.into(),
+			gas_limit: 100_000.into(),
+			destination: TransactionAction::Call(h160(BOB)),
+			value: U256::zero(),
+			data: vec![],
+			access_list: vec![],
+			authorization_list: authorizations,
+			signature: ecdsa_signature(sender, H256::zero()),
+		};
+		edit(&mut tx);
+		tx.signature = ecdsa_signature(sender, EIP7702TransactionMessage::from(tx.clone()).hash());
+		pallet_ethereum::Call::transact { transaction: TransactionV3::EIP7702(tx) }
+	}
+
+	fn check_ecdsa(call: &pallet_ethereum::Call<Test>) -> Result<H160, TransactionValidityError> {
+		PqTransaction::check_ethereum_self_contained(call).unwrap()
+	}
+
+	fn disable_ecdsa_of(address: H160) {
+		let header = PqAccountInfo { ecdsa_disabled: true, ..Default::default() };
+		PqAccountOf::<Test>::insert(AccountId::from(address), header);
+	}
+
+	#[test]
+	fn ecdsa_transactions_of_a_blocked_account_are_refused() {
+		new_test_ext().execute_with(|| {
+			let (pair, from) = ecdsa_account(1);
+			let call = ecdsa_transfer(&pair);
+			assert_eq!(check_ecdsa(&call), Ok(from));
+			disable_ecdsa_of(from);
+			let invalid_sender = Err(custom(TransactionValidationError::InvalidSignature));
+			assert_eq!(check_ecdsa(&call), invalid_sender);
+
+			// The freeze refuses every ECDSA transaction.
+			let (other, other_from) = ecdsa_account(2);
+			assert_eq!(check_ecdsa(&ecdsa_transfer(&other)), Ok(other_from));
+			assert_ok!(PqAccount::freeze_ecdsa(RuntimeOrigin::root(), 2));
+			System::set_block_number(2);
+			assert_eq!(check_ecdsa(&ecdsa_transfer(&other)), invalid_sender);
+		});
+	}
+
+	#[test]
+	fn an_authorization_by_a_blocked_account_refuses_the_transaction() {
+		new_test_ext().execute_with(|| {
+			let (sender, from) = ecdsa_account(1);
+			let (signer, authority) = ecdsa_account(2);
+			let call = delegation(&sender, vec![authorization(&signer)]);
+			// No authorization is recovered from a list over Frontier's limit, or below the base
+			// fee, where a zero fee would let an empty account pass the balance check...
+			let too_many = delegation_with(&sender, vec![authorization(&signer); 256], |tx| {
+				tx.gas_limit = 10_000_000.into()
+			});
+			assert_eq!(
+				check_ecdsa(&too_many),
+				Err(custom(TransactionValidationError::AuthorizationListTooLarge))
+			);
+			let free = delegation_with(&sender, vec![authorization(&signer)], |tx| {
+				tx.max_fee_per_gas = U256::zero()
+			});
+			assert_eq!(check_ecdsa(&free), Err(custom(TransactionValidationError::GasPriceTooLow)));
+			// ...or for a sender who cannot pay for the gas limit...
+			assert_eq!(check_ecdsa(&call), Err(InvalidTransaction::Payment.into()));
+			<Balances as Mutate<AccountId>>::set_balance(&from.into(), 1_000_000);
+			assert_eq!(check_ecdsa(&call), Ok(from));
+			// ...and a gas limit that covers 25,000 gas per authorization.
+			let many = delegation(&sender, vec![authorization(&signer); 5]);
+			assert_eq!(check_ecdsa(&many), Err(custom(TransactionValidationError::GasLimitTooLow)));
+
+			disable_ecdsa_of(authority);
+			assert_eq!(
+				check_ecdsa(&call),
+				Err(custom(TransactionValidationError::InvalidSignature))
+			);
+			// Without authorizations, the sender alone counts.
+			assert_eq!(check_ecdsa(&delegation(&sender, vec![])), Ok(from));
+		});
 	}
 
 	#[test]

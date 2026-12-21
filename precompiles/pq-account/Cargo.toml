@@ -12,6 +12,7 @@ repository = { workspace = true }
 fp-evm = { workspace = true }
 frame-support = { workspace = true }
 pallet-evm = { workspace = true, features = ["forbid-evm-reentrancy"] }
+pallet-evm-precompile-simple = { workspace = true }
 pallet-pq-account = { workspace = true }
 pq-signatures = { workspace = true }
 precompile-utils = { workspace = true }
@@ -35,6 +36,7 @@ std = [
 	"fp-evm/std",
 	"frame-support/std",
 	"pallet-evm/std",
+	"pallet-evm-precompile-simple/std",
 	"pallet-pq-account/std",
 	"pq-signatures/std",
 	"precompile-utils/std",

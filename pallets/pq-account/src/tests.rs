@@ -1,6 +1,6 @@
 use crate::{
-	mock::*, AuthAction, DisabledSchemes, Error, Event, KeyRole, NewPqKey, PqAccountOf,
-	PqPublicKeyOf, PqScheme, WeightInfo,
+	mock::*, AuthAction, DisabledSchemes, EcdsaFreezeAt, Error, Event, KeyRole, NewPqKey,
+	PqAccountOf, PqPublicKeyOf, PqScheme, WeightInfo,
 };
 use frame_support::{
 	assert_noop, assert_ok,
@@ -394,5 +394,103 @@ fn verify_message_with_key_needs_no_account_but_an_enabled_scheme() {
 		assert!(!verify(&ml.public(), &hash, SlhDsaSha2_192s, &ml_sig));
 		assert_ok!(PqAccount::set_scheme_status(RuntimeOrigin::root(), MlDsa65, false));
 		assert!(!verify(&ml.public(), &hash, MlDsa65, &ml_sig));
+	});
+}
+
+fn disable_ecdsa(who: AccountId, auth: &TestKey) -> DispatchResult {
+	let sig = auth.sign(&PqAccount::auth_message(&who, nonce(who), &AuthAction::DisableEcdsa));
+	PqAccount::disable_ecdsa(RuntimeOrigin::signed(who), auth.scheme(), sig.try_into().unwrap())
+}
+
+#[test]
+fn account_disables_its_ecdsa_once() {
+	new_test_ext().execute_with(|| {
+		let (ml, slh) = (TestKey::ml(1), TestKey::slh(1));
+		assert_noop!(disable_ecdsa(ALICE, &ml), Error::<Test>::NotRegistered);
+		assert_ok!(register(
+			ALICE,
+			vec![new_key(ALICE, &ml, Routine), new_key(ALICE, &slh, Recovery)]
+		));
+		assert!(!PqAccount::ecdsa_blocked(&ALICE));
+
+		// A signature over another action, or by a key the account does not hold, is refused.
+		let other = ml.sign(&PqAccount::auth_message(
+			&ALICE,
+			0,
+			&AuthAction::Remove { scheme: SlhDsaSha2_192s },
+		));
+		assert_noop!(
+			PqAccount::disable_ecdsa(
+				RuntimeOrigin::signed(ALICE),
+				MlDsa65,
+				other.try_into().unwrap()
+			),
+			Error::<Test>::InvalidAuthSignature
+		);
+		assert_noop!(disable_ecdsa(ALICE, &TestKey::ml(2)), Error::<Test>::InvalidAuthSignature);
+
+		// The Recovery key may authorize it too.
+		assert_ok!(disable_ecdsa(ALICE, &slh));
+		System::assert_last_event(Event::EcdsaDisabled { account: ALICE }.into());
+		let header = PqAccountOf::<Test>::get(ALICE).unwrap();
+		assert!(header.ecdsa_disabled);
+		assert_eq!(header.nonce, 1);
+		assert!(PqAccount::ecdsa_blocked(&ALICE));
+		assert!(!PqAccount::ecdsa_blocked(&BOB));
+		assert_noop!(disable_ecdsa(ALICE, &ml), Error::<Test>::EcdsaAlreadyDisabled);
+	});
+}
+
+#[test]
+fn delegated_account_cannot_disable_ecdsa() {
+	new_test_ext().execute_with(|| {
+		let key = TestKey::ml(1);
+		assert_ok!(register(DELEGATED, vec![new_key(DELEGATED, &key, Routine)]));
+		assert_noop!(disable_ecdsa(DELEGATED, &key), Error::<Test>::HasCode);
+	});
+}
+
+#[test]
+fn freeze_blocks_every_account_from_its_block() {
+	new_test_ext().execute_with(|| {
+		let key = TestKey::ml(1);
+		assert_noop!(
+			PqAccount::freeze_ecdsa(RuntimeOrigin::signed(ALICE), 10),
+			DispatchError::BadOrigin
+		);
+		assert_noop!(
+			PqAccount::freeze_ecdsa(RuntimeOrigin::root(), 1),
+			Error::<Test>::FreezeNotInFuture
+		);
+		// Every guardian needs PQ keys.
+		Guardians::set(vec![ALICE]);
+		assert_noop!(
+			PqAccount::freeze_ecdsa(RuntimeOrigin::root(), 10),
+			Error::<Test>::GuardianWithoutPqKeys
+		);
+		assert_ok!(register(ALICE, vec![new_key(ALICE, &key, Routine)]));
+
+		assert_ok!(PqAccount::freeze_ecdsa(RuntimeOrigin::root(), 10));
+		System::assert_last_event(Event::EcdsaFreezeScheduled { at: 10 }.into());
+		assert_eq!(EcdsaFreezeAt::<Test>::get(), Some(10));
+		assert_noop!(
+			PqAccount::freeze_ecdsa(RuntimeOrigin::root(), 20),
+			Error::<Test>::FreezeAlreadyScheduled
+		);
+
+		System::set_block_number(9);
+		assert!(!PqAccount::ecdsa_frozen());
+		assert!(!PqAccount::ecdsa_blocked(&BOB));
+		System::set_block_number(10);
+		assert!(PqAccount::ecdsa_frozen());
+		assert!(PqAccount::ecdsa_blocked(&ALICE));
+		assert!(PqAccount::ecdsa_blocked(&BOB));
+		// A Legacy account can no longer register: its ECDSA signature may be forged.
+		assert_noop!(
+			register(BOB, vec![new_key(BOB, &TestKey::ml(2), Routine)]),
+			Error::<Test>::EcdsaFrozen
+		);
+		// PQ-authorized key changes still work.
+		assert_ok!(set_key(ALICE, new_key(ALICE, &TestKey::slh(1), Recovery), &key));
 	});
 }

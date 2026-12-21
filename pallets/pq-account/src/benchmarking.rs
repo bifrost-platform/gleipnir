@@ -173,5 +173,43 @@ mod benchmarks {
 		Ok(())
 	}
 
+	/// `s` = 1 if the authorizing key is SLH-DSA.
+	#[benchmark]
+	fn disable_ecdsa(s: Linear<0, 1>) -> Result<(), BenchmarkError> {
+		let who: T::AccountId = whitelisted_caller();
+		let (ml, slh) = (TestKey::ml(1), TestKey::slh(1));
+		store_keys::<T>(&who, &ml, &slh);
+		let auth = if s == 1 { &slh } else { &ml };
+		let sig = auth_sig::<T>(&who, auth, &AuthAction::DisableEcdsa);
+
+		#[block]
+		{
+			Pallet::<T>::do_disable_ecdsa(&who, auth.scheme(), &sig)?;
+		}
+
+		assert!(PqAccountOf::<T>::get(&who).expect("registered").ecdsa_disabled);
+		Ok(())
+	}
+
+	/// `g` guardians, each holding a PQ key. The runtime's `FreezeGuardians` reads come on top.
+	#[benchmark]
+	fn freeze_ecdsa(g: Linear<0, 100>) -> Result<(), BenchmarkError> {
+		let guardians: Vec<T::AccountId> = (0..g).map(|i| account("guardian", i, 0)).collect();
+		for who in &guardians {
+			PqAccountOf::<T>::insert(who, init_header(PqScheme::MlDsa65));
+		}
+		// The harness moves block 0 to 1 after this setup, so set the block here.
+		frame_system::Pallet::<T>::set_block_number(1u32.into());
+		let at = 2u32.into();
+
+		#[block]
+		{
+			Pallet::<T>::do_freeze_ecdsa(at, &guardians)?;
+		}
+
+		assert_eq!(EcdsaFreezeAt::<T>::get(), Some(at));
+		Ok(())
+	}
+
 	impl_benchmark_test_suite!(Pallet, crate::mock::new_test_ext(), crate::mock::Test);
 }

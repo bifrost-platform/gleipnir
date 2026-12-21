@@ -1,12 +1,12 @@
-use crate::{PqAccountPrecompile, PqAccountPrecompileCall};
+use crate::{GatedECRecover, PqAccountPrecompile, PqAccountPrecompileCall};
 use fp_account::AccountId20;
 use fp_evm::{Context, Precompile, PrecompileFailure};
-use frame_support::{construct_runtime, derive_impl, parameter_types, traits::ConstU64};
+use frame_support::{assert_ok, construct_runtime, derive_impl, parameter_types, traits::ConstU64};
 use pallet_evm::IdentityAddressMapping;
 use pallet_pq_account::{PqAccountOf, PqPublicKeyOf};
 use pq_signatures::{testing::TestKey, PqScheme};
 use precompile_utils::testing::{decode_revert_message, Alice, MockHandle};
-use sp_core::{H160, U256};
+use sp_core::{ecdsa, Pair, H160, H256, U256};
 use sp_runtime::BuildStorage;
 
 construct_runtime!(
@@ -79,6 +79,8 @@ impl pallet_pq_account::Config for Test {
 	type OnStorageCharge = ();
 	type StorageFeePerByte = ConstU64<0>;
 	type GovernanceOrigin = frame_system::EnsureRoot<AccountId20>;
+	type HasCode = frame_support::traits::Nothing;
+	type FreezeGuardians = ();
 	type WeightInfo = ();
 }
 
@@ -119,5 +121,67 @@ fn key_changes_refuse_delegatecall() {
 		// The same call made directly registers the key.
 		register_keys_at(H160::from_low_u64_be(0x0A00)).expect("direct call");
 		assert!(PqPublicKeyOf::<Test>::get(who, PqScheme::MlDsa65).is_some());
+	});
+}
+
+#[test]
+fn disable_ecdsa_turns_the_callers_ecdsa_off() {
+	new_test_ext().execute_with(|| {
+		let who = AccountId20::from(H160::from(Alice));
+		register_keys_at(H160::from_low_u64_be(0x0A00)).expect("registered");
+		let auth = pallet_pq_account::AuthAction::DisableEcdsa;
+		let sig =
+			TestKey::ml(1).sign(&pallet_pq_account::Pallet::<Test>::auth_message(&who, 0, &auth));
+		let precompile = H160::from_low_u64_be(0x0A00);
+		let mut handle = MockHandle::new(
+			precompile,
+			Context { address: precompile, caller: Alice.into(), apparent_value: U256::zero() },
+		);
+		handle.input =
+			PqAccountPrecompileCall::<Test>::disable_ecdsa { auth_scheme: 1, auth_sig: sig.into() }
+				.into();
+		<PqAccountPrecompile<Test> as Precompile>::execute(&mut handle).expect("disabled");
+		assert!(PqAccountOf::<Test>::get(who).unwrap().ecdsa_disabled);
+	});
+}
+
+#[test]
+fn gated_ecrecover_recovers_nothing_for_a_blocked_signer() {
+	new_test_ext().execute_with(|| {
+		let pair = ecdsa::Pair::from_seed(&[1; 32]);
+		let signer = H160::from(AccountId20::from(pair.public()));
+		let hash = H256::repeat_byte(7);
+		let sig = pair.sign_prehashed(&hash.0);
+		let sig: &[u8] = sig.as_ref();
+		// hash ‖ v (27 or 28, as a word) ‖ r ‖ s
+		let mut input = hash.0.to_vec();
+		input.extend(H256::from_low_u64_be(27 + sig[64] as u64).0);
+		input.extend(&sig[..64]);
+		let ecrecover = |input: &[u8]| {
+			let mut handle = MockHandle::new(
+				H160::from_low_u64_be(1),
+				Context {
+					address: H160::from_low_u64_be(1),
+					caller: Alice.into(),
+					apparent_value: U256::zero(),
+				},
+			);
+			handle.input = input.to_vec();
+			GatedECRecover::<Test>::execute(&mut handle).expect("never fails").output
+		};
+		assert_eq!(ecrecover(&input), H256::from(signer).0.to_vec());
+
+		// The signer turned ECDSA off.
+		let header =
+			pallet_pq_account::PqAccountInfo { ecdsa_disabled: true, ..Default::default() };
+		PqAccountOf::<Test>::insert(AccountId20::from(signer), header);
+		assert!(ecrecover(&input).is_empty());
+		PqAccountOf::<Test>::remove(AccountId20::from(signer));
+		assert!(!ecrecover(&input).is_empty());
+
+		// The freeze blocks every signer.
+		assert_ok!(pallet_pq_account::Pallet::<Test>::freeze_ecdsa(RuntimeOrigin::root(), 2));
+		System::set_block_number(2);
+		assert!(ecrecover(&input).is_empty());
 	});
 }

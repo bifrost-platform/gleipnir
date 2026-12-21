@@ -1,7 +1,10 @@
 #![cfg_attr(not(feature = "std"), no_std)]
 
-//! EVM precompile for `pallet-pq-account`: register and manage an account's PQ keys, and read
-//! them. The runtime picks its address (the template uses 0x0A00).
+//! EVM precompile for `pallet-pq-account`: register and manage an account's PQ keys, turn its
+//! ECDSA off, and read them. The runtime picks its address (the template uses 0x0A00).
+//!
+//! [`GatedECRecover`] replaces `ecrecover` (address 1) so that a blocked account's ECDSA
+//! signatures recover nothing.
 //!
 //! Same rules as the pallet's extrinsics; see that crate. Differences:
 //! - Key changes are EOA only (`msg.sender == tx.origin`, and not through DELEGATECALL): a contract
@@ -21,14 +24,15 @@ use frame_support::{
 	dispatch::{GetDispatchInfo, PostDispatchInfo},
 	pallet_prelude::{Decode, Encode},
 };
-use pallet_evm::{AddressMapping, GasWeightMapping};
+use pallet_evm::{AddressMapping, GasWeightMapping, Precompile, PrecompileResult};
+use pallet_evm_precompile_simple::ECRecover;
 use pallet_pq_account::{
 	KeyRole, NewPqKey, Pallet as PqAccount, PqAccountInfo, PqAccountOf, PqPublicKeyOf, WeightInfo,
 	MAX_PQ_KEYS,
 };
 use pq_signatures::{slh_count, PqScheme, MAX_PQ_PUBLIC_KEY_LEN, MAX_PQ_SIGNATURE_LEN};
 use precompile_utils::prelude::*;
-use sp_core::{ConstU32, MaxEncodedLen};
+use sp_core::{ConstU32, MaxEncodedLen, H160};
 use sp_runtime::{traits::Dispatchable, DispatchError};
 use sp_std::{marker::PhantomData, vec::Vec};
 
@@ -102,6 +106,26 @@ where
 			]));
 		Self::execute(handle, weight, || {
 			PqAccount::<Runtime>::do_remove_pq_key(&who, scheme, auth_scheme, auth_sig.as_bytes())
+				.map(|()| 0)
+		})
+	}
+
+	/// Turns the caller's ECDSA off for good. `authSig` is by any of its keys over `auth_message`
+	/// with the `DisableEcdsa` action (see the pallet).
+	#[precompile::public("disableEcdsa(uint8,bytes)")]
+	fn disable_ecdsa(
+		handle: &mut impl PrecompileHandle,
+		auth_scheme: u8,
+		auth_sig: SignatureBytes,
+	) -> EvmResult {
+		let who = Self::eoa_caller(handle)?;
+		let auth_scheme = Self::scheme(auth_scheme)?;
+		let weight =
+			<Runtime as pallet_pq_account::Config>::WeightInfo::disable_ecdsa(slh_count([
+				auth_scheme,
+			]));
+		Self::execute(handle, weight, || {
+			PqAccount::<Runtime>::do_disable_ecdsa(&who, auth_scheme, auth_sig.as_bytes())
 				.map(|()| 0)
 		})
 	}
@@ -199,5 +223,37 @@ where
 			public: public.try_into().map_err(|_| revert("PqAccount: public key too long"))?,
 			pop_sig: pop_sig.try_into().map_err(|_| revert("PqAccount: signature too long"))?,
 		})
+	}
+}
+
+/// `ecrecover` (address 1) that recovers nothing, as for an invalid signature, when the signer's
+/// ECDSA is blocked (`pallet_pq_account::Pallet::ecdsa_blocked`): it turned ECDSA off, or the
+/// freeze is in effect. A contract then refuses the signature like any invalid one, so a forged
+/// `permit` moves nothing. Costs `ecrecover`'s gas plus one storage read when it recovers a signer.
+pub struct GatedECRecover<Runtime>(PhantomData<Runtime>);
+
+impl<Runtime> Precompile for GatedECRecover<Runtime>
+where
+	Runtime: pallet_pq_account::Config + pallet_evm::Config,
+	<Runtime as pallet_evm::Config>::AddressMapping: AddressMapping<Runtime::AccountId>,
+{
+	fn execute(handle: &mut impl PrecompileHandle) -> PrecompileResult {
+		let mut result = ECRecover::execute(handle)?;
+		if result.output.len() != 32 {
+			return Ok(result);
+		}
+		// The signer's header (Blake2_128Concat key: 16-byte hash + 20-byte account). The freeze
+		// block is one value every ECDSA transaction's checks read, so only its proof is charged:
+		// a 32-byte key and a block number of at most 8 bytes.
+		handle.record_db_read::<Runtime>(36 + PqAccountInfo::max_encoded_len())?;
+		handle.record_external_cost(None, Some(32 + 8), None)?;
+		let signer = H160::from_slice(&result.output[12..]);
+		let who = <Runtime::AddressMapping as AddressMapping<Runtime::AccountId>>::into_account_id(
+			signer,
+		);
+		if PqAccount::<Runtime>::ecdsa_blocked(&who) {
+			result.output.clear();
+		}
+		Ok(result)
 	}
 }

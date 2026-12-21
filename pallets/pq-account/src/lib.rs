@@ -18,6 +18,11 @@
 //!   [`Pallet::pop_message`].
 //! - Governance can turn a broken scheme off chain-wide ([`DisabledSchemes`]); its keys then cannot
 //!   authorize anything and no new key of it can be registered.
+//! - ECDSA can be turned off for one account by the account itself ([`Pallet::disable_ecdsa`],
+//!   authorized like a key change), or for every account by governance from a set block
+//!   ([`Pallet::freeze_ecdsa`]). Both are one-way. [`Pallet::ecdsa_blocked`] tells whether an
+//!   account's ECDSA signatures still count; `pallet-pq-transaction` and the precompiles enforce
+//!   it.
 //! - Storage is paid for in the fee, not with a deposit: the extrinsics withdraw `StorageFeePerByte
 //!   × stored-byte growth` and hand it to `OnStorageCharge`. The EVM precompile instead records the
 //!   same growth as EVM storage gas, so it calls the `do_*` functions, which do not charge.
@@ -48,7 +53,7 @@ use frame_support::{
 	traits::{
 		fungible::{Balanced, Credit, Inspect},
 		tokens::{Fortitude, Precision, Preservation},
-		OnUnbalanced,
+		Contains, OnUnbalanced,
 	},
 };
 use frame_system::pallet_prelude::*;
@@ -156,6 +161,8 @@ pub enum AuthAction {
 	Set { scheme: PqScheme, role: KeyRole, public_hash: H256 },
 	#[codec(index = 1)]
 	Remove { scheme: PqScheme },
+	#[codec(index = 2)]
+	DisableEcdsa,
 }
 
 #[frame_support::pallet]
@@ -184,8 +191,17 @@ pub mod pallet {
 		/// native and EVM paths cost the same for storage.
 		type StorageFeePerByte: Get<BalanceOf<Self>>;
 
-		/// May turn schemes off and on. Wire to root.
+		/// May turn schemes off and on, and schedule the ECDSA freeze. Wire to root.
 		type GovernanceOrigin: EnsureOrigin<Self::RuntimeOrigin>;
+
+		/// Accounts with EVM code. A signing account has code only through an EIP-7702
+		/// delegation, whose code may accept other keys, so such an account cannot disable ECDSA
+		/// until it undelegates. `pallet_pq_transaction::HasEvmCode`, or `Nothing` without an EVM.
+		type HasCode: Contains<Self::AccountId>;
+
+		/// Accounts that must hold PQ keys before the ECDSA freeze can be scheduled, so the chain
+		/// can still be governed after it: the sudo key and the governance members.
+		type FreezeGuardians: Get<Vec<Self::AccountId>>;
 
 		type WeightInfo: WeightInfo;
 	}
@@ -212,6 +228,10 @@ pub mod pallet {
 	pub type DisabledSchemes<T: Config> =
 		StorageValue<_, BoundedVec<PqScheme, ConstU32<MAX_DISABLED_SCHEMES>>, ValueQuery>;
 
+	/// The block from which no ECDSA signature counts (see [`Pallet::freeze_ecdsa`]).
+	#[pallet::storage]
+	pub type EcdsaFreezeAt<T: Config> = StorageValue<_, BlockNumberFor<T>, OptionQuery>;
+
 	#[pallet::event]
 	#[pallet::generate_deposit(pub(crate) fn deposit_event)]
 	pub enum Event<T: Config> {
@@ -228,6 +248,14 @@ pub mod pallet {
 		SchemeStatusChanged {
 			scheme: PqScheme,
 			enabled: bool,
+		},
+		/// The account's ECDSA signatures no longer count.
+		EcdsaDisabled {
+			account: T::AccountId,
+		},
+		/// From block `at`, no ECDSA signature counts.
+		EcdsaFreezeScheduled {
+			at: BlockNumberFor<T>,
 		},
 	}
 
@@ -265,6 +293,18 @@ pub mod pallet {
 		NonceOverflow,
 		/// `DisabledSchemes` is full.
 		TooManyDisabledSchemes,
+		/// The account's ECDSA is already disabled.
+		EcdsaAlreadyDisabled,
+		/// The account has EVM code (an EIP-7702 delegation); undelegate first.
+		HasCode,
+		/// The ECDSA freeze is in effect: an ECDSA signature authorizes nothing.
+		EcdsaFrozen,
+		/// The ECDSA freeze is already scheduled.
+		FreezeAlreadyScheduled,
+		/// The freeze block must come after the current block.
+		FreezeNotInFuture,
+		/// One of `FreezeGuardians` has no PQ keys.
+		GuardianWithoutPqKeys,
 	}
 
 	#[pallet::call]
@@ -364,6 +404,32 @@ pub mod pallet {
 			}
 			Ok(())
 		}
+
+		/// Turns the account's ECDSA off for good: its ECDSA transactions, `ecrecover` results
+		/// and EIP-7702 authorizations stop counting. `auth_sig` is by any of its keys over
+		/// `auth_message(account, nonce, DisableEcdsa)`.
+		#[pallet::call_index(4)]
+		#[pallet::weight(<T as Config>::WeightInfo::disable_ecdsa(slh_count([*auth_scheme])))]
+		pub fn disable_ecdsa(
+			origin: OriginFor<T>,
+			auth_scheme: PqScheme,
+			auth_sig: PqSignature,
+		) -> DispatchResult {
+			let who = ensure_signed(origin)?;
+			Self::do_disable_ecdsa(&who, auth_scheme, &auth_sig)
+		}
+
+		/// Turns ECDSA off for every account from block `at`, for good: from then on only PQ
+		/// signatures count, and a Legacy account can no longer register keys. Refused unless
+		/// every `FreezeGuardians` account holds PQ keys. There is no call to undo it.
+		#[pallet::call_index(5)]
+		#[pallet::weight(
+			<T as Config>::WeightInfo::freeze_ecdsa(T::FreezeGuardians::get().len() as u32)
+		)]
+		pub fn freeze_ecdsa(origin: OriginFor<T>, at: BlockNumberFor<T>) -> DispatchResult {
+			T::GovernanceOrigin::ensure_origin(origin)?;
+			Self::do_freeze_ecdsa(at, &T::FreezeGuardians::get())
+		}
 	}
 
 	impl<T: Config> Pallet<T> {
@@ -420,6 +486,8 @@ pub mod pallet {
 			who: &T::AccountId,
 			keys: Vec<NewPqKey>,
 		) -> Result<u64, DispatchError> {
+			// Authorized by ECDSA alone, which a quantum attacker could forge after the freeze.
+			ensure!(!Self::ecdsa_frozen(), Error::<T>::EcdsaFrozen);
 			ensure!(!PqAccountOf::<T>::contains_key(who), Error::<T>::AlreadyRegistered);
 			ensure!(!keys.is_empty(), Error::<T>::NoKeys);
 			ensure!(keys.iter().any(|k| k.role == KeyRole::Routine), Error::<T>::NoRoutineKey);
@@ -539,6 +607,54 @@ pub mod pallet {
 			PqPublicKeyOf::<T>::remove(who, scheme);
 			Self::deposit_event(Event::PqKeyRemoved { account: who.clone(), scheme });
 			Ok(())
+		}
+
+		/// [`Self::disable_ecdsa`]. Grows no storage.
+		pub fn do_disable_ecdsa(
+			who: &T::AccountId,
+			auth_scheme: PqScheme,
+			auth_sig: &[u8],
+		) -> DispatchResult {
+			let mut header = PqAccountOf::<T>::get(who).ok_or(Error::<T>::NotRegistered)?;
+			ensure!(!header.ecdsa_disabled, Error::<T>::EcdsaAlreadyDisabled);
+			ensure!(!T::HasCode::contains(who), Error::<T>::HasCode);
+			header.role_of(auth_scheme).ok_or(Error::<T>::AuthKeyNotRegistered)?;
+			Self::check_auth_shape(auth_scheme, auth_sig, &DisabledSchemes::<T>::get())?;
+			Self::verify_auth(who, &header, auth_scheme, auth_sig, &AuthAction::DisableEcdsa)?;
+
+			header.nonce = header.nonce.checked_add(1).ok_or(Error::<T>::NonceOverflow)?;
+			header.ecdsa_disabled = true;
+			PqAccountOf::<T>::insert(who, header);
+			Self::deposit_event(Event::EcdsaDisabled { account: who.clone() });
+			Ok(())
+		}
+
+		/// [`Self::freeze_ecdsa`] with its guardians.
+		pub fn do_freeze_ecdsa(
+			at: BlockNumberFor<T>,
+			guardians: &[T::AccountId],
+		) -> DispatchResult {
+			ensure!(EcdsaFreezeAt::<T>::get().is_none(), Error::<T>::FreezeAlreadyScheduled);
+			ensure!(at > frame_system::Pallet::<T>::block_number(), Error::<T>::FreezeNotInFuture);
+			ensure!(
+				guardians.iter().all(PqAccountOf::<T>::contains_key),
+				Error::<T>::GuardianWithoutPqKeys
+			);
+			EcdsaFreezeAt::<T>::put(at);
+			Self::deposit_event(Event::EcdsaFreezeScheduled { at });
+			Ok(())
+		}
+
+		/// Whether the ECDSA freeze is in effect.
+		pub fn ecdsa_frozen() -> bool {
+			EcdsaFreezeAt::<T>::get()
+				.is_some_and(|at| frame_system::Pallet::<T>::block_number() >= at)
+		}
+
+		/// Whether `who`'s ECDSA signatures no longer count: it disabled ECDSA, or the freeze is
+		/// in effect. Reads the freeze block and the account's header.
+		pub fn ecdsa_blocked(who: &T::AccountId) -> bool {
+			Self::ecdsa_frozen() || PqAccountOf::<T>::get(who).is_some_and(|h| h.ecdsa_disabled)
 		}
 
 		fn genesis_hash() -> T::Hash {
