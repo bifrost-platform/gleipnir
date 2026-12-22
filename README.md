@@ -398,6 +398,14 @@ polkadot-sdk and Frontier come from bifrost-platform's forks, branch `bifrost-po
 
 A node using these crates must take polkadot-sdk and Frontier from the same sources.
 
+All crates share one version. Take them from the same git tag:
+
+```toml
+pallet-pq-account = { git = "https://github.com/bifrost-platform/pluggable-pq-signatures", tag = "v0.1.0", default-features = false }
+```
+
+Before 1.0, a minor release (0.1 → 0.2) may break the API, storage or signed formats, or move to a new polkadot-sdk release. A patch release (0.1.0 → 0.1.1) does not.
+
 ## Testing
 
 ```sh

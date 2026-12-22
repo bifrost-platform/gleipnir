@@ -1,7 +1,7 @@
 [package]
 name = "pallet-pq-account"
-version = "0.1.0"
 description = "The post-quantum keys of accounts: register, replace and remove ML-DSA-65 and SLH-DSA-SHA2-192s keys, with Routine and Recovery roles."
+version = { workspace = true }
 authors = { workspace = true }
 edition = { workspace = true }
 license = { workspace = true }

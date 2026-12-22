@@ -1,7 +1,7 @@
 [package]
 name = "precompile-pq-account"
-version = "0.1.0"
 description = "EVM precompile for pallet-pq-account: register and manage an account's post-quantum keys."
+version = { workspace = true }
 authors = { workspace = true }
 edition = { workspace = true }
 license = { workspace = true }

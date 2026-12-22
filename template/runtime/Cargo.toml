@@ -1,8 +1,8 @@
 [package]
 name = "pq-template-runtime"
+description = "A Frontier runtime with PQ accounts."
 version = "0.0.0"
 license = { workspace = true }
-description = "A Frontier runtime with PQ accounts."
 publish = false
 authors = { workspace = true }
 edition = { workspace = true }

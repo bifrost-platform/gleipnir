@@ -1,7 +1,7 @@
 [package]
 name = "pallet-pq-transaction"
-version = "0.1.0"
 description = "Transactions signed by post-quantum keys: Substrate transactions, and Ethereum transactions sent through eth_sendRawTransaction."
+version = { workspace = true }
 authors = { workspace = true }
 edition = { workspace = true }
 license = { workspace = true }
