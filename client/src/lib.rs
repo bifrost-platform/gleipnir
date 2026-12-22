@@ -5,13 +5,33 @@
 //! and the pool views (`eth_getTransactionByHash`, `txpool_*`, …) show their sender, which their
 //! record's signature names. Pass it to `fc_rpc::Eth` and `fc_rpc::TxPool` with
 //! `replace_config`. The runtime must implement [`PqTransactionApi`].
+//!
+//! A PQ transaction's record is an EIP-1559 transaction, so the RPC shows it as type 2, which
+//! Ethereum tools read. Its transaction object adds the fields that carry its authorization, and
+//! its receipt the first two:
+//!
+//! - `pqType`: [`PQ_TX_TYPE`], `"0x50"`.
+//! - `pqScheme`: the scheme's id, as in the envelope: `"0x1"` ML-DSA-65, `"0x2"` SLH-DSA.
+//! - `pqSignature`: the PQ signature.
+//! - `pqPublicKey`: the public key the envelope attached, if it did.
+//!
+//! The last two come from the extrinsic that carries the transaction, so they are missing when
+//! the node no longer has the block's body.
 
-use std::marker::PhantomData;
+use std::{collections::BTreeMap, marker::PhantomData};
 
+use ethereum::EIP1559Transaction;
+use fc_rpc::{Carriers, EthereumTransaction};
+use fc_rpc_core::types::ExtraFields;
 use pallet_pq_transaction::PqTransactionApi;
-use pq_signatures::eth::{pq_sender, PQ_TX_TYPE};
+use parity_scale_codec::{Compact, Decode, DecodeAll, Encode};
+use pq_signatures::{
+	eth::{encode_envelope, pq_sender, record_sender, PQ_TX_TYPE},
+	PqPublicKey, PqScheme, PqSignature,
+};
+use sc_client_api::BlockBackend;
 use sp_api::ProvideRuntimeApi;
-use sp_core::{H160, H256};
+use sp_core::{bytes::to_hex, H160, H256};
 use sp_runtime::traits::Block as BlockT;
 
 /// `Inner`, the node's own Ethereum RPC config, plus PQ transactions.
@@ -20,7 +40,7 @@ pub struct PqEthConfig<Inner>(PhantomData<Inner>);
 impl<B, C, Inner> fc_rpc::EthConfig<B, C> for PqEthConfig<Inner>
 where
 	B: BlockT,
-	C: ProvideRuntimeApi<B>,
+	C: ProvideRuntimeApi<B> + BlockBackend<B>,
 	C::Api: PqTransactionApi<B>,
 	Inner: fc_rpc::EthConfig<B, C>,
 {
@@ -42,9 +62,216 @@ where
 		})
 	}
 
-	fn pending_sender(transaction: &fc_rpc::EthereumTransaction) -> Option<H160> {
+	fn pending_sender(transaction: &EthereumTransaction) -> Option<H160> {
 		pq_sender(transaction)
 			.map(|(from, _)| from)
 			.or_else(|| Inner::pending_sender(transaction))
+	}
+
+	fn transaction_fields(
+		client: &C,
+		carriers: Carriers<'_, B>,
+		transactions: &[EthereumTransaction],
+	) -> Vec<ExtraFields> {
+		let mut fields = Inner::transaction_fields(client, carriers, transactions);
+		if transactions.iter().all(|transaction| pq_sender(transaction).is_none()) {
+			return fields;
+		}
+		let (at, extrinsics) = match carriers {
+			Carriers::Block(hash) =>
+				(hash, client.block_body(hash).ok().flatten().unwrap_or_default()),
+			Carriers::Pool(at, collect) => (at, collect()),
+		};
+		let carried = transact_prefix(client, at, transactions)
+			.map(|prefix| {
+				extrinsics
+					.iter()
+					.filter_map(|extrinsic| transact_arguments(&extrinsic.encode(), &prefix))
+					.collect()
+			})
+			.unwrap_or_default();
+		add_pq_fields(&mut fields, transactions, carried);
+		fields
+	}
+
+	fn receipt_fields(transaction: &EthereumTransaction) -> ExtraFields {
+		let mut fields = Inner::receipt_fields(transaction);
+		if let Some((_, scheme)) = pq_sender(transaction) {
+			fields.extend(record_fields(scheme));
+		}
+		fields
+	}
+}
+
+/// The arguments of `PqTransaction::transact`: the record, the signature and the public key.
+type TransactArguments = (EIP1559Transaction, PqSignature, Option<PqPublicKey>);
+
+/// Adds to `fields`, one map per transaction, the fields of the PQ transactions among
+/// `transactions`, whose signatures the `carried` calls hold.
+fn add_pq_fields(
+	fields: &mut Vec<ExtraFields>,
+	transactions: &[EthereumTransaction],
+	carried: Vec<TransactArguments>,
+) {
+	let mut signed: BTreeMap<H256, (PqSignature, Option<PqPublicKey>)> = carried
+		.into_iter()
+		.map(|(record, signature, public)| (record.hash(), (signature, public)))
+		.collect();
+	fields.resize(transactions.len(), ExtraFields::new());
+	for (fields, transaction) in fields.iter_mut().zip(transactions) {
+		let Some((_, scheme)) = pq_sender(transaction) else { continue };
+		fields.extend(record_fields(scheme));
+		let Some((signature, public)) = signed.remove(&transaction.hash()) else { continue };
+		fields.insert("pqSignature".into(), to_hex(&signature, false).into());
+		if let Some(public) = public {
+			fields.insert("pqPublicKey".into(), to_hex(&public, false).into());
+		}
+	}
+}
+
+/// The fields a PQ transaction's record gives.
+fn record_fields(scheme: PqScheme) -> ExtraFields {
+	let id = scheme.using_encoded(|id| id[0]);
+	ExtraFields::from([
+		("pqType".into(), format!("{PQ_TX_TYPE:#x}").into()),
+		("pqScheme".into(), format!("{id:#x}").into()),
+	])
+}
+
+/// What a `PqTransaction::transact` extrinsic starts with after its length, as the runtime at
+/// `at` builds one: its version byte and its call's pallet and call indexes. `None` if the
+/// runtime does not build one for the first PQ record in `transactions`.
+fn transact_prefix<B, C>(
+	client: &C,
+	at: B::Hash,
+	transactions: &[EthereumTransaction],
+) -> Option<[u8; 3]>
+where
+	B: BlockT,
+	C: ProvideRuntimeApi<B>,
+	C::Api: PqTransactionApi<B>,
+{
+	let (record, from, scheme) = transactions.iter().find_map(|transaction| match transaction {
+		EthereumTransaction::EIP1559(record) =>
+			record_sender(record).map(|(from, scheme)| (record, from, scheme)),
+		_ => None,
+	})?;
+	// Converting checks no signature, so an empty one does.
+	let envelope = encode_envelope(record, from, scheme, &[], None);
+	let (extrinsic, _) = client.runtime_api().convert_pq_transaction(at, envelope).ok()??;
+	let encoded = extrinsic.encode();
+	let mut input = &encoded[..];
+	Compact::<u32>::decode(&mut input).ok()?;
+	input.get(..3)?.try_into().ok()
+}
+
+/// The arguments of the encoded `extrinsic` if it is a `PqTransaction::transact` extrinsic: one
+/// that starts with `prefix`, from [`transact_prefix`].
+fn transact_arguments(extrinsic: &[u8], prefix: &[u8; 3]) -> Option<TransactArguments> {
+	let mut input = extrinsic;
+	let length = Compact::<u32>::decode(&mut input).ok()?.0 as usize;
+	if input.len() != length {
+		return None;
+	}
+	DecodeAll::decode_all(&mut input.strip_prefix(prefix)?).ok()
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use pq_signatures::eth::record_signature;
+	use serde_json::json;
+
+	fn record(nonce: u64) -> EIP1559Transaction {
+		EIP1559Transaction {
+			chain_id: 0xbfc,
+			nonce: nonce.into(),
+			max_priority_fee_per_gas: 0.into(),
+			max_fee_per_gas: 1.into(),
+			gas_limit: 21_000.into(),
+			action: ethereum::TransactionAction::Call(H160::repeat_byte(2)),
+			value: 1.into(),
+			input: vec![],
+			access_list: vec![],
+			signature: record_signature(PqScheme::MlDsa65, H160::repeat_byte(1)),
+		}
+	}
+
+	/// A bare extrinsic calling `PqTransaction::transact`, if it is pallet 89's call 0.
+	const TRANSACT: [u8; 3] = [4, 89, 0];
+
+	/// An encoded extrinsic that starts with `prefix` (version, pallet, call), then `arguments`.
+	fn extrinsic(prefix: [u8; 3], arguments: impl Encode) -> Vec<u8> {
+		let mut extrinsic = prefix.to_vec();
+		arguments.encode_to(&mut extrinsic);
+		extrinsic.encode()
+	}
+
+	#[test]
+	fn pq_transactions_show_their_signature() {
+		let signature = PqSignature::truncate_from(vec![7; 3309]);
+		let public = PqPublicKey::truncate_from(vec![8; 1952]);
+		let ecdsa = EthereumTransaction::EIP1559(EIP1559Transaction {
+			signature: ethereum::eip1559::TransactionSignature::new(
+				true,
+				H256::repeat_byte(3),
+				H256::repeat_byte(4),
+			)
+			.unwrap(),
+			..record(9)
+		});
+		let transactions = [
+			ecdsa,
+			EthereumTransaction::EIP1559(record(0)),
+			EthereumTransaction::EIP1559(record(1)),
+			EthereumTransaction::EIP1559(record(2)),
+		];
+		// The block carries no call for the last one.
+		let carried = vec![
+			(record(0), signature.clone(), Some(public.clone())),
+			(record(1), signature.clone(), None),
+		];
+
+		let mut fields = Vec::new();
+		add_pq_fields(&mut fields, &transactions, carried);
+
+		let fields: Vec<_> = fields.into_iter().map(|f| serde_json::to_value(f).unwrap()).collect();
+		let signature = to_hex(&signature, false);
+		assert_eq!(fields[0], json!({}));
+		assert_eq!(
+			fields[1],
+			json!({
+				"pqType": "0x50",
+				"pqScheme": "0x1",
+				"pqSignature": signature,
+				"pqPublicKey": to_hex(&public, false),
+			})
+		);
+		assert_eq!(
+			fields[2],
+			json!({ "pqType": "0x50", "pqScheme": "0x1", "pqSignature": signature })
+		);
+		assert_eq!(fields[3], json!({ "pqType": "0x50", "pqScheme": "0x1" }));
+	}
+
+	#[test]
+	fn only_transact_extrinsics_carry_pq_transactions() {
+		let signature = PqSignature::truncate_from(vec![7; 3309]);
+		let arguments = (record(0), &signature, None::<PqPublicKey>);
+		let mut trailing = extrinsic(TRANSACT, &arguments);
+		trailing.push(0);
+
+		assert_eq!(
+			transact_arguments(&extrinsic(TRANSACT, &arguments), &TRANSACT),
+			Some((record(0), signature.clone(), None))
+		);
+		// Another pallet's or call's arguments, even ones that decode as `transact`'s.
+		assert_eq!(transact_arguments(&extrinsic([4, 90, 0], &arguments), &TRANSACT), None);
+		assert_eq!(transact_arguments(&extrinsic([4, 89, 1], &arguments), &TRANSACT), None);
+		// Signed rather than bare.
+		assert_eq!(transact_arguments(&extrinsic([0x84, 89, 0], &arguments), &TRANSACT), None);
+		assert_eq!(transact_arguments(&trailing, &TRANSACT), None);
+		assert_eq!(transact_arguments(&extrinsic(TRANSACT, 42u32), &TRANSACT), None);
+		assert_eq!(transact_arguments(&[], &TRANSACT), None);
 	}
 }

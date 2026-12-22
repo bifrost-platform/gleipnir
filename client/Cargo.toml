@@ -1,6 +1,6 @@
 [package]
 name = "pq-account-client"
-description = "Node-side support for post-quantum transactions: eth_sendRawTransaction accepts them."
+description = "Node-side support for post-quantum transactions: eth_sendRawTransaction accepts them, and the Ethereum RPC shows their signatures."
 version = { workspace = true }
 authors = { workspace = true }
 edition = { workspace = true }
@@ -8,9 +8,16 @@ license = { workspace = true }
 repository = { workspace = true }
 
 [dependencies]
+ethereum = { workspace = true, features = ["std"] }
 fc-rpc = { workspace = true }
+fc-rpc-core = { workspace = true }
 pallet-pq-transaction = { workspace = true, features = ["std"] }
+parity-scale-codec = { workspace = true, features = ["std"] }
 pq-signatures = { workspace = true, features = ["std"] }
+sc-client-api = { workspace = true }
 sp-api = { workspace = true, features = ["default"] }
 sp-core = { workspace = true, features = ["default"] }
 sp-runtime = { workspace = true, features = ["default"] }
+
+[dev-dependencies]
+serde_json = { workspace = true, features = ["std"] }

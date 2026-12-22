@@ -89,7 +89,7 @@ flowchart TB
 | `precompile-pq-account` | [`precompiles/pq-account`](precompiles/pq-account) | Key management from the EVM: `registerKeys`, `setKey`, `removeKey`, `disableEcdsa`, `getAccount`, `getKey`. `GatedECRecover`, the `ecrecover` that honours the ECDSA switch-off. |
 | `precompile-pq-verifier` | [`precompiles/pq-verifier`](precompiles/pq-verifier) | Signature checks for contracts: `verify`, `verifyWithKey`. |
 | `precompile-pq-transaction` | [`precompiles/pq-transaction`](precompiles/pq-transaction) | `txExtraGas`, `initExtraGas`: the extra gas a wallet adds to `eth_estimateGas`. |
-| `pq-account-client` | [`client`](client) | Node side: lets the Ethereum RPC and transaction pool accept PQ transactions. |
+| `pq-account-client` | [`client`](client) | Node side: lets the Ethereum RPC and transaction pool accept PQ transactions, and adds their PQ signatures to the RPC's transaction objects. |
 | `pq-template-node`, `pq-template-runtime` | [`template`](template) | A minimal Frontier node with everything wired in. |
 
 Each precompile ships its Solidity interface in `src/interface.sol`.
@@ -277,7 +277,7 @@ io.merge(Eth::new(/* ... */).replace_config::<EthConfig<C, BE>>().into_rpc())?;
 io.merge(TxPool::new(client, pool).replace_config::<EthConfig<C, BE>>().into_rpc())?;
 ```
 
-and require `pallet_pq_transaction::PqTransactionApi<Block>` from the runtime API.
+and require `pallet_pq_transaction::PqTransactionApi<Block>` from the runtime API and `BlockBackend<Block>` from the client.
 
 </details>
 
@@ -351,6 +351,17 @@ The node turns the envelope into `PqTransaction::transact`. The EVM block record
 
 Its EIP-1559 hash is the transaction hash everywhere: the pool, the result of `eth_sendRawTransaction`, the block and the receipt. The PQ signature itself stays in the extrinsic. The envelope and record layouts are frozen for type `0x50`.
 
+The RPC shows the record as a type-2 transaction, which Ethereum libraries read, and adds these fields to its transaction object (`eth_getTransactionByHash`, `eth_getBlockByNumber` with full transactions, …):
+
+| Field | Value |
+|-------|-------|
+| `pqType` | `"0x50"` |
+| `pqScheme` | the envelope's `scheme`: `"0x1"` ML-DSA-65, `"0x2"` SLH-DSA-SHA2-192s |
+| `pqSignature` | the envelope's `pqSignature` |
+| `pqPublicKey` | the envelope's `publicKey`, if it has one |
+
+Its receipt adds `pqType` and `pqScheme`. The last two fields come from the block's body, so a node that no longer has it leaves them out. Ethereum libraries that build typed objects (ethers, web3.js) drop unknown fields; read them from the raw JSON-RPC response. The names avoid the standard ones on purpose: ethers fails on a `signature` or `authorizationList` it cannot read as ECDSA.
+
 ### Gas
 
 | Item | Gas | Template, ML-DSA-65 |
@@ -391,7 +402,7 @@ cargo build --release -p pq-template-node --features runtime-benchmarks
 
 polkadot-sdk and Frontier come from bifrost-platform's forks, branch `bifrost-polkadot-stable2611`. The Ethereum transaction path needs hooks the Frontier fork adds for transactions not authorized by ECDSA:
 
-- `EthConfig::convert_raw_transaction` and `pending_sender`,
+- `EthConfig::convert_raw_transaction`, `pending_sender`, `transaction_fields` and `receipt_fields`,
 - `TxPool::replace_config`,
 - `pallet_ethereum`'s `*_with_config` functions,
 - a fifth type parameter on `fp_self_contained::UncheckedExtrinsic`, for extension versions beyond 0.
