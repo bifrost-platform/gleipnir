@@ -125,6 +125,19 @@ fn key_changes_refuse_delegatecall() {
 }
 
 #[test]
+fn a_pallet_error_reverts_with_its_name() {
+	new_test_ext().execute_with(|| {
+		let precompile = H160::from_low_u64_be(0x0A00);
+		register_keys_at(precompile).expect("registered");
+		match register_keys_at(precompile) {
+			Err(PrecompileFailure::Revert { output, .. }) =>
+				assert_eq!(decode_revert_message(&output), b"PqAccount: AlreadyRegistered"),
+			other => panic!("expected a revert, got {other:?}"),
+		}
+	});
+}
+
+#[test]
 fn disable_ecdsa_turns_the_callers_ecdsa_off() {
 	new_test_ext().execute_with(|| {
 		let who = AccountId20::from(H160::from(Alice));

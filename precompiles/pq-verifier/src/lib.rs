@@ -48,11 +48,11 @@ where
 		Ok(PqAccount::<Runtime>::verify_message(&who, &hash.0, scheme, signature.as_bytes()))
 	}
 
-	/// Whether `signature` is by `publicKey` of `scheme` over `"pq-account/msg/v1" ‖ hash`, for a
-	/// key no account registered (a contract's own signer set, an off-chain or cross-chain
-	/// signer). Same results and gas as `verify`, except that any well-formed key is accepted; a
-	/// scheme governance disabled is false. Reverts only when the input does not decode, a key
-	/// over `MAX_PQ_PUBLIC_KEY_LEN` included.
+	/// Whether `signature` is by `publicKey` of `scheme` over `"pq-account/msg/v1" ‖ hash`. It does
+	/// not look at accounts, so a key's registration and role do not matter (for a contract's own
+	/// signer set, an off-chain or cross-chain signer). Same results and gas as `verify`, except
+	/// that any well-formed key is accepted; a scheme governance disabled is false. Reverts only
+	/// when the input does not decode, a key over `MAX_PQ_PUBLIC_KEY_LEN` included.
 	#[precompile::public("verifyWithKey(bytes,bytes32,uint8,bytes)")]
 	#[precompile::view]
 	fn verify_with_key(

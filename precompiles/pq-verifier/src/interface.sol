@@ -33,11 +33,12 @@ interface PqVerifier {
 
     /// @dev Whether `signature` is by `publicKey` of `scheme` over
     ///          "pq-account/msg/v1" || hash
-    ///      for a key no account registered: a contract's own signer set, an off-chain or
-    ///      cross-chain signer. publicKey is 1,952 B for ML-DSA-65 and 48 B for
-    ///      SLH-DSA-SHA2-192s. Returns false on a bad signature, a key of the wrong length, an
-    ///      unknown scheme or one governance disabled; reverts only on malformed input or a key
-    ///      over 1,952 bytes. Costs the same gas as verify.
+    ///      It does not look at accounts, so whether and how the key is registered does not
+    ///      matter. For a contract's own signer set, an off-chain or cross-chain signer.
+    ///      publicKey is 1,952 B for ML-DSA-65 and 48 B for SLH-DSA-SHA2-192s. Returns false on
+    ///      a bad signature, a key of the wrong length, an unknown scheme or one governance
+    ///      disabled; reverts only on malformed input or a key over 1,952 bytes. Costs the same
+    ///      gas as verify.
     function verifyWithKey(bytes calldata publicKey, bytes32 hash, uint8 scheme, bytes calldata signature)
         external
         view

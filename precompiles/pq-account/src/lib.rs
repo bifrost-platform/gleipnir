@@ -33,7 +33,7 @@ use pallet_pq_account::{
 use pq_signatures::{slh_count, PqScheme, MAX_PQ_PUBLIC_KEY_LEN, MAX_PQ_SIGNATURE_LEN};
 use precompile_utils::prelude::*;
 use sp_core::{ConstU32, MaxEncodedLen, H160};
-use sp_runtime::{traits::Dispatchable, DispatchError};
+use sp_runtime::{traits::Dispatchable, DispatchError, ModuleError};
 use sp_std::{marker::PhantomData, vec::Vec};
 
 type PublicKeyBytes = BoundedBytes<ConstU32<MAX_PQ_PUBLIC_KEY_LEN>>;
@@ -197,7 +197,12 @@ where
 		op: impl FnOnce() -> Result<u64, DispatchError>,
 	) -> EvmResult {
 		RuntimeHelper::<Runtime>::record_external_cost(handle, weight, 0)?;
-		let growth = op().map_err(|e| revert(alloc::format!("PqAccount: {e:?}")))?;
+		let growth = op().map_err(|e| match e {
+			// Name the pallet error, e.g. "PqAccount: InvalidAuthSignature".
+			DispatchError::Module(ModuleError { message: Some(name), .. }) =>
+				revert(alloc::format!("PqAccount: {name}")),
+			e => revert(alloc::format!("PqAccount: {e:?}")),
+		})?;
 		handle.record_external_cost(None, None, Some(growth))?;
 		handle.record_cost(Runtime::GasWeightMapping::weight_to_gas(weight))?;
 		Ok(())
