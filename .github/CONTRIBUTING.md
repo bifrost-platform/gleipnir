@@ -1,6 +1,6 @@
 # Contributing
 
-Thanks for your interest in Pluggable PQ Signatures. The project is a work in progress, so its
+Thanks for your interest in Gleipnir. The project is a work in progress, so its
 interfaces may still change.
 
 ## Before you start

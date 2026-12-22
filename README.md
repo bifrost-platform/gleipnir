@@ -1,8 +1,8 @@
 <div align="center">
 
-# Pluggable PQ Signatures
+# Gleipnir
 
-**Post-quantum signatures for Substrate chains with a Frontier EVM.**<br/>Keep your Ethereum addresses. Plug in the signature schemes you choose.
+**Pluggable post-quantum signatures for Substrate chains with a Frontier EVM.**<br/>Keep your Ethereum addresses. Plug in the signature schemes you choose.
 
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE) [![Rust](https://img.shields.io/badge/rust-1.94-orange.svg)](rust-toolchain.toml) [![polkadot-sdk](https://img.shields.io/badge/polkadot--sdk-stable2611-E6007A.svg)](#dependencies) [![Status](https://img.shields.io/badge/status-work%20in%20progress-orange.svg)](#security)
 
@@ -15,7 +15,7 @@
 
 ## Overview
 
-A large enough quantum computer breaks ECDSA, and with it every account on an EVM chain. Pluggable PQ Signatures lets a Substrate chain running the Frontier EVM (`AccountId20`) move its accounts to post-quantum signature schemes of its choice, **without changing a single address**: balances, staking positions and contract roles stay where they are.
+A large enough quantum computer breaks ECDSA, and with it every account on an EVM chain. Gleipnir lets a Substrate chain running the Frontier EVM (`AccountId20`) move its accounts to post-quantum signature schemes of its choice, **without changing a single address**: balances, staking positions and contract roles stay where they are.
 
 - 🔑 **Same address, new keys.** An account registers PQ public keys next to its ECDSA key.
 - 🆕 **PQ-only accounts.** An account can start from a PQ key alone; its first transaction creates it.
@@ -401,7 +401,7 @@ A node using these crates must take polkadot-sdk and Frontier from the same sour
 All crates share one version. Take them from the same git tag:
 
 ```toml
-pallet-pq-account = { git = "https://github.com/bifrost-platform/pluggable-pq-signatures", tag = "v0.1.0", default-features = false }
+pallet-pq-account = { git = "https://github.com/bifrost-platform/gleipnir", tag = "v0.1.0", default-features = false }
 ```
 
 Before 1.0, a minor release (0.1 → 0.2) may break the API, storage or signed formats, or move to a new polkadot-sdk release. A patch release (0.1.0 → 0.1.1) does not.

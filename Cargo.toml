@@ -17,7 +17,7 @@ authors = ["bifrost-platform"]
 version = "0.1.0"
 edition = "2021"
 license = "Apache-2.0"
-repository = "https://github.com/bifrost-platform/pluggable-pq-signatures"
+repository = "https://github.com/bifrost-platform/gleipnir"
 
 # polkadot-sdk and Frontier come from bifrost-platform's forks, branch
 # bifrost-polkadot-stable2611: the Ethereum transaction path needs the Frontier fork's hooks for

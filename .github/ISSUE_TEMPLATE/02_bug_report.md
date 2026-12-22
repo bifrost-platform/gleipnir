@@ -1,6 +1,6 @@
 ---
 name: Bug report
-about: Report a bug in pluggable-pq-signatures.
+about: Report a bug in Gleipnir.
 
 ---
 ### Version or commit

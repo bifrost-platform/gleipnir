@@ -1,6 +1,6 @@
 ---
 name: Request feature
-about: Suggest a new feature for pluggable-pq-signatures.
+about: Suggest a new feature for Gleipnir.
 
 ---
 
