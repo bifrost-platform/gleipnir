@@ -14,8 +14,11 @@
 //! - `pqScheme`: the scheme's id, as in the envelope: `"0x1"` ML-DSA-65, `"0x2"` SLH-DSA.
 //! - `pqSignature`: the PQ signature.
 //! - `pqPublicKey`: the public key the envelope attached, if it did.
+//! - `pqAuthorizationList`: its EIP-7702 authorizations signed by PQ keys, if it carries any:
+//!   `{chainId, address, nonce, authority, scheme, signature}` each. The standard
+//!   `authorizationList` would make Ethereum libraries recover an ECDSA signer.
 //!
-//! The last two come from the extrinsic that carries the transaction, so they are missing when
+//! The last three come from the extrinsic that carries the transaction, so they are missing when
 //! the node no longer has the block's body.
 
 use std::{collections::BTreeMap, marker::PhantomData};
@@ -26,7 +29,7 @@ use fc_rpc_core::types::ExtraFields;
 use pallet_pq_transaction::PqTransactionApi;
 use parity_scale_codec::{Compact, Decode, DecodeAll, Encode};
 use pq_signatures::{
-	eth::{encode_envelope, pq_sender, record_sender, PQ_TX_TYPE},
+	eth::{encode_envelope, pq_sender, record_sender, PqAuthorization, PQ_TX_TYPE},
 	PqPublicKey, PqScheme, PqSignature,
 };
 use sc_client_api::BlockBackend;
@@ -103,8 +106,10 @@ where
 	}
 }
 
-/// The arguments of `PqTransaction::transact`: the record, the signature and the public key.
-type TransactArguments = (EIP1559Transaction, PqSignature, Option<PqPublicKey>);
+/// The arguments of `PqTransaction::transact`: the record, the signature, the public key and the
+/// authorizations.
+type TransactArguments =
+	(EIP1559Transaction, PqSignature, Option<PqPublicKey>, Vec<PqAuthorization>);
 
 /// Adds to `fields`, one map per transaction, the fields of the PQ transactions among
 /// `transactions`, whose signatures the `carried` calls hold.
@@ -113,20 +118,39 @@ fn add_pq_fields(
 	transactions: &[EthereumTransaction],
 	carried: Vec<TransactArguments>,
 ) {
-	let mut signed: BTreeMap<H256, (PqSignature, Option<PqPublicKey>)> = carried
+	let mut signed: BTreeMap<H256, _> = carried
 		.into_iter()
-		.map(|(record, signature, public)| (record.hash(), (signature, public)))
+		.map(|(record, signature, public, authorizations)| {
+			(record.hash(), (signature, public, authorizations))
+		})
 		.collect();
 	fields.resize(transactions.len(), ExtraFields::new());
 	for (fields, transaction) in fields.iter_mut().zip(transactions) {
 		let Some((_, scheme)) = pq_sender(transaction) else { continue };
 		fields.extend(record_fields(scheme));
-		let Some((signature, public)) = signed.remove(&transaction.hash()) else { continue };
+		let Some((signature, public, authorizations)) = signed.remove(&transaction.hash()) else {
+			continue;
+		};
 		fields.insert("pqSignature".into(), to_hex(&signature, false).into());
 		if let Some(public) = public {
 			fields.insert("pqPublicKey".into(), to_hex(&public, false).into());
 		}
+		if !authorizations.is_empty() {
+			let list = authorizations.iter().map(authorization_fields).collect();
+			fields.insert("pqAuthorizationList".into(), serde_json::Value::Array(list));
+		}
 	}
+}
+
+fn authorization_fields(authorization: &PqAuthorization) -> serde_json::Value {
+	serde_json::json!({
+		"chainId": format!("{:#x}", authorization.chain_id),
+		"address": authorization.address,
+		"nonce": format!("{:#x}", authorization.nonce),
+		"authority": authorization.authority,
+		"scheme": format!("{:#x}", authorization.scheme.using_encoded(|id| id[0])),
+		"signature": to_hex(&authorization.signature, false),
+	})
 }
 
 /// The fields a PQ transaction's record gives.
@@ -157,7 +181,7 @@ where
 		_ => None,
 	})?;
 	// Converting checks no signature, so an empty one does.
-	let envelope = encode_envelope(record, from, scheme, &[], None);
+	let envelope = encode_envelope(record, from, scheme, &[], None, &[]);
 	let (extrinsic, _) = client.runtime_api().convert_pq_transaction(at, envelope).ok()??;
 	let encoded = extrinsic.encode();
 	let mut input = &encoded[..];
@@ -166,14 +190,19 @@ where
 }
 
 /// The arguments of the encoded `extrinsic` if it is a `PqTransaction::transact` extrinsic: one
-/// that starts with `prefix`, from [`transact_prefix`].
+/// that starts with `prefix`, from [`transact_prefix`]. A runtime from before authorizations has
+/// no fourth argument.
 fn transact_arguments(extrinsic: &[u8], prefix: &[u8; 3]) -> Option<TransactArguments> {
 	let mut input = extrinsic;
 	let length = Compact::<u32>::decode(&mut input).ok()?.0 as usize;
 	if input.len() != length {
 		return None;
 	}
-	DecodeAll::decode_all(&mut input.strip_prefix(prefix)?).ok()
+	let arguments = input.strip_prefix(prefix)?;
+	DecodeAll::decode_all(&mut &arguments[..]).ok().or_else(|| {
+		let (record, signature, public) = DecodeAll::decode_all(&mut &arguments[..]).ok()?;
+		Some((record, signature, public, Vec::new()))
+	})
 }
 
 #[cfg(test)]
@@ -226,10 +255,18 @@ mod tests {
 			EthereumTransaction::EIP1559(record(1)),
 			EthereumTransaction::EIP1559(record(2)),
 		];
+		let authorization = PqAuthorization {
+			chain_id: 0xbfc,
+			address: H160::repeat_byte(5),
+			nonce: 3,
+			authority: H160::repeat_byte(6),
+			scheme: PqScheme::SlhDsaSha2_192s,
+			signature: PqSignature::truncate_from(vec![9; 16_224]),
+		};
 		// The block carries no call for the last one.
 		let carried = vec![
-			(record(0), signature.clone(), Some(public.clone())),
-			(record(1), signature.clone(), None),
+			(record(0), signature.clone(), Some(public.clone()), vec![]),
+			(record(1), signature.clone(), None, vec![authorization.clone()]),
 		];
 
 		let mut fields = Vec::new();
@@ -249,7 +286,19 @@ mod tests {
 		);
 		assert_eq!(
 			fields[2],
-			json!({ "pqType": "0x50", "pqScheme": "0x1", "pqSignature": signature })
+			json!({
+				"pqType": "0x50",
+				"pqScheme": "0x1",
+				"pqSignature": signature,
+				"pqAuthorizationList": [{
+					"chainId": "0xbfc",
+					"address": "0x0505050505050505050505050505050505050505",
+					"nonce": "0x3",
+					"authority": "0x0606060606060606060606060606060606060606",
+					"scheme": "0x2",
+					"signature": to_hex(&authorization.signature, false),
+				}],
+			})
 		);
 		assert_eq!(fields[3], json!({ "pqType": "0x50", "pqScheme": "0x1" }));
 	}
@@ -257,13 +306,19 @@ mod tests {
 	#[test]
 	fn only_transact_extrinsics_carry_pq_transactions() {
 		let signature = PqSignature::truncate_from(vec![7; 3309]);
-		let arguments = (record(0), &signature, None::<PqPublicKey>);
+		let arguments = (record(0), &signature, None::<PqPublicKey>, Vec::<PqAuthorization>::new());
 		let mut trailing = extrinsic(TRANSACT, &arguments);
 		trailing.push(0);
 
 		assert_eq!(
 			transact_arguments(&extrinsic(TRANSACT, &arguments), &TRANSACT),
-			Some((record(0), signature.clone(), None))
+			Some((record(0), signature.clone(), None, vec![]))
+		);
+		// A runtime's from before authorizations.
+		let old = (record(0), &signature, None::<PqPublicKey>);
+		assert_eq!(
+			transact_arguments(&extrinsic(TRANSACT, old), &TRANSACT),
+			Some((record(0), signature.clone(), None, vec![]))
 		);
 		// Another pallet's or call's arguments, even ones that decode as `transact`'s.
 		assert_eq!(transact_arguments(&extrinsic([4, 90, 0], &arguments), &TRANSACT), None);

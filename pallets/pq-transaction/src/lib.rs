@@ -12,7 +12,8 @@
 //!   `eth_sendRawTransaction` (see [`pq_signatures::eth`]). It is self-contained like
 //!   `pallet_ethereum`'s `transact`: it runs through the same pool and block checks and lands in
 //!   the EVM block with its receipt and logs. Its extra intrinsic gas ([`Pallet::tx_extra_gas`])
-//!   pays for the signature verify and size.
+//!   pays for the signature verify and size. It may carry EIP-7702 authorizations signed by PQ keys
+//!   ([`eth::PqAuthorization`]), which the EVM applies as EIP-7702 ones.
 //!
 //! An account can also start with a PQ key and no ECDSA key: its address is
 //! [`pq_signatures::pq_address`] of the key, and its first transaction, on either path, carries the
@@ -55,7 +56,10 @@ use pallet_pq_account::{
 	init_storage_bytes, DisabledSchemes, KeyRole, Pallet as PqAccount, PqAccountOf, PqPublicKeyOf,
 	WeightInfo,
 };
-use pq_signatures::{eth, pq_address, slh_count, PqPublicKey, PqScheme, PqSignature, TX_DOMAIN};
+use pq_signatures::{
+	eth::{self, PqAuthorization, MAX_PQ_AUTHORIZATIONS},
+	pq_address, slh_count, PqPublicKey, PqScheme, PqSignature, TX_DOMAIN,
+};
 use sp_core::{H160, H256, U256};
 use sp_runtime::{
 	traits::{DispatchInfoOf, Dispatchable, UniqueSaturatedInto, Zero},
@@ -65,6 +69,9 @@ use sp_runtime::{
 /// Gas per byte of PQ signature or attached public key in [`Pallet::tx_extra_gas`]: calldata's
 /// non-zero-byte price.
 pub const SIGNATURE_GAS_PER_BYTE: u64 = 16;
+
+/// The authorizations a [`Call::transact`] carries.
+pub type Authorizations = BoundedVec<PqAuthorization, ConstU32<MAX_PQ_AUTHORIZATIONS>>;
 
 #[frame_support::pallet]
 pub mod pallet {
@@ -92,11 +99,18 @@ pub mod pallet {
 	#[pallet::call]
 	impl<T: Config> Pallet<T> {
 		/// A PQ-signed Ethereum transaction (see [`pq_signatures::eth`]): `transaction` is its
-		/// block record, `signature` the PQ signature over [`eth::signing_message`] and `public`
-		/// the key a new PQ account's first transactions carry. Only self-contained: the signature
-		/// is verified before dispatch, and `pallet_ethereum` applies the record with
-		/// [`Pallet::transaction_extra_gas`] added to the intrinsic gas. Fees and the nonce are
-		/// taken in the EVM, as for any Ethereum transaction.
+		/// block record, `signature` the PQ signature over [`eth::signing_message`], `public`
+		/// the key a new PQ account's first transactions carry and `authorizations` its EIP-7702
+		/// authorizations. Only self-contained: the signature is verified before dispatch, and
+		/// `pallet_ethereum` applies the record with [`Pallet::transaction_extra_gas`] added to the
+		/// intrinsic gas. Fees and the nonce are taken in the EVM, as for any Ethereum
+		/// transaction.
+		///
+		/// The authorizations' signatures are verified here, and each one the authority's Routine
+		/// key signed goes to the EVM, which applies it as EIP-7702 does: before the call, kept
+		/// if the call reverts, skipped if its chain id or nonce does not match or the authority
+		/// has other code. One with a bad signature is skipped too, as EIP-7702 skips one whose
+		/// signer it cannot recover. The transaction pays for all of them either way.
 		#[pallet::call_index(0)]
 		#[pallet::weight(<T as pallet_evm::Config>::GasWeightMapping::gas_to_weight(
 			transaction.gas_limit.unique_saturated_into(),
@@ -108,6 +122,7 @@ pub mod pallet {
 			// Verified in `check_self_contained`; kept here as the transaction's signature.
 			_signature: PqSignature,
 			public: Option<PqPublicKey>,
+			authorizations: Authorizations,
 		) -> DispatchResultWithPostInfo {
 			let source = T::EthereumOrigin::ensure_origin(origin)?;
 			let scheme = match eth::record_sender(&transaction) {
@@ -125,10 +140,28 @@ pub mod pallet {
 				// Before the EVM runs, so the key stays even if the transaction reverts.
 				PqAccount::<T>::init_account(&who, scheme, public);
 			}
+			// After the initialization, so a new account's key can authorize its own delegation.
+			let authorities = authorizations
+				.iter()
+				.map(|authorization| {
+					(
+						U256::from(authorization.chain_id),
+						authorization.address,
+						U256::from(authorization.nonce),
+						Self::authorizes(authorization).then_some(authorization.authority),
+					)
+				})
+				.collect();
 			pallet_ethereum::Pallet::<T>::apply_transaction_with_config(
 				source,
 				TransactionV3::EIP1559(transaction),
-				Self::evm_config(Self::transaction_extra_gas(scheme, attached, init)),
+				Self::evm_config(Self::transaction_extra_gas(
+					scheme,
+					attached,
+					init,
+					&authorizations,
+				)),
+				authorities,
 			)
 		}
 	}
@@ -227,6 +260,19 @@ pub mod pallet {
 			Ok(SignerKey { public, role, init: false })
 		}
 
+		/// Whether `authorization` is signed by its authority's Routine key of its scheme. Its
+		/// chain id and nonce, and the authority's code, are the EVM's to check, as for EIP-7702.
+		/// An account whose ECDSA is disabled may delegate too: its PQ key chooses the code.
+		pub fn authorizes(authorization: &PqAuthorization) -> bool {
+			let PqAuthorization { chain_id, address, nonce, authority, scheme, signature } =
+				authorization;
+			let Ok(key) = Self::signer_key(&T::AccountId::from(*authority), *scheme, None) else {
+				return false;
+			};
+			let msg = eth::authorization_message(*chain_id, *address, *nonce, *authority, *scheme);
+			key.role == KeyRole::Routine && scheme.verify(&key.public, &msg, signature)
+		}
+
 		/// Gas a PQ transaction of `scheme` pays on top of an Ethereum transaction's intrinsic
 		/// gas: the signature verify's weight in gas, plus [`SIGNATURE_GAS_PER_BYTE`] per
 		/// signature byte. Reads no storage. It is not refunded and shows in the receipt's
@@ -252,15 +298,37 @@ pub mod pallet {
 		}
 
 		/// The extra intrinsic gas of a PQ Ethereum transaction: [`Self::tx_extra_gas`]; with
-		/// an attached public key, also its bytes; and if that key initializes the account,
-		/// [`Self::init_extra_gas`] in full.
-		pub fn transaction_extra_gas(scheme: PqScheme, attached: bool, init: bool) -> u64 {
+		/// an attached public key, also its bytes; if that key initializes the account,
+		/// [`Self::init_extra_gas`] in full; and for each authorization, [`Self::tx_extra_gas`] of
+		/// its scheme. The EVM charges EIP-7702's gas per authorization on top.
+		pub fn transaction_extra_gas(
+			scheme: PqScheme,
+			attached: bool,
+			init: bool,
+			authorizations: &[PqAuthorization],
+		) -> u64 {
 			let key = match (attached, init) {
 				(_, true) => Self::init_extra_gas(scheme),
 				(true, false) => Self::key_gas(scheme),
 				(false, false) => 0,
 			};
-			Self::tx_extra_gas(scheme).saturating_add(key)
+			authorizations
+				.iter()
+				.map(|authorization| Self::tx_extra_gas(authorization.scheme))
+				.fold(Self::tx_extra_gas(scheme).saturating_add(key), u64::saturating_add)
+		}
+
+		/// [`Self::transaction_extra_gas`] plus EIP-7702's gas per authorization: the intrinsic gas
+		/// `pallet_ethereum`'s checks must add, as the record carries no authorizations.
+		pub(crate) fn checked_extra_gas(
+			scheme: PqScheme,
+			attached: bool,
+			init: bool,
+			authorizations: &[PqAuthorization],
+		) -> u64 {
+			let per_authorization = <T as pallet_evm::Config>::config().gas_per_empty_account_cost;
+			Self::transaction_extra_gas(scheme, attached, init, authorizations)
+				.saturating_add(per_authorization.saturating_mul(authorizations.len() as u64))
 		}
 
 		fn key_gas(scheme: PqScheme) -> u64 {
@@ -282,10 +350,14 @@ pub mod pallet {
 		/// too little balance or too little gas, so such a transaction cannot make the node
 		/// verify. Errors match `pallet_ethereum`'s: a bad signature is its `InvalidSignature`
 		/// ("invalid sender"); a sender without such a key is `BadSigner`, as a blocked one is.
+		///
+		/// Authorizations are checked only for their shape here; their signatures are verified
+		/// when the transaction is applied, which pays for them (see [`Call::transact`]).
 		pub fn check_transaction(
 			transaction: &EIP1559Transaction,
 			signature: &[u8],
 			attached: Option<&PqPublicKey>,
+			authorizations: &[PqAuthorization],
 		) -> Result<H160, TransactionValidityError> {
 			let invalid_signature =
 				InvalidTransaction::Custom(TransactionValidationError::InvalidSignature as u8);
@@ -315,6 +387,27 @@ pub mod pallet {
 			if account.balance < cost {
 				return Err(InvalidTransaction::Payment.into());
 			}
+			if !authorizations.is_empty() {
+				// As in EIP-7702, where a transaction with authorizations has a destination.
+				if transaction.action == TransactionAction::Create {
+					return Err(InvalidTransaction::Call.into());
+				}
+				// `pallet_ethereum` sees no authorizations in the record, so it may take the call
+				// for a feeless one and skip the base fee; the EVM then charges the fee, which
+				// must not be zero.
+				if transaction.max_fee_per_gas <
+					<T as pallet_evm::Config>::FeeCalculator::min_gas_price().0
+				{
+					return Err(InvalidTransaction::Custom(
+						TransactionValidationError::GasPriceTooLow as u8,
+					)
+					.into());
+				}
+				// The gas pays for the scheme's signature length.
+				if authorizations.iter().any(|a| a.signature.len() != a.scheme.signature_len()) {
+					return Err(invalid_signature.into());
+				}
+			}
 			// A lower bound only: validation then checks the exact intrinsic gas (data, access
 			// list) with `evm_config`.
 			let config = <T as pallet_evm::Config>::config();
@@ -322,14 +415,21 @@ pub mod pallet {
 				TransactionAction::Call(_) => config.gas_transaction_call,
 				TransactionAction::Create => config.gas_transaction_create,
 			};
-			let extra = Self::transaction_extra_gas(scheme, attached.is_some(), key.init);
+			let extra =
+				Self::checked_extra_gas(scheme, attached.is_some(), key.init, authorizations);
 			if transaction.gas_limit < U256::from(base.saturating_add(extra)) {
 				return Err(InvalidTransaction::Custom(
 					TransactionValidationError::GasLimitTooLow as u8,
 				)
 				.into());
 			}
-			let msg = eth::signing_message(transaction, from, scheme, attached.map(|key| &key[..]));
+			let msg = eth::signing_message(
+				transaction,
+				from,
+				scheme,
+				attached.map(|key| &key[..]),
+				authorizations,
+			);
 			if !scheme.verify(&key.public, &msg, signature) {
 				return Err(invalid_signature.into());
 			}
@@ -357,8 +457,13 @@ where
 	/// Prechecks and verifies the PQ signature; the sender on success.
 	pub fn check_self_contained(&self) -> Option<Result<H160, TransactionValidityError>> {
 		match self {
-			Call::transact { transaction, signature, public } =>
-				Some(Pallet::<T>::check_transaction(transaction, signature, public.as_ref())),
+			Call::transact { transaction, signature, public, authorizations } =>
+				Some(Pallet::<T>::check_transaction(
+					transaction,
+					signature,
+					public.as_ref(),
+					authorizations,
+				)),
 			_ => None,
 		}
 	}
@@ -411,13 +516,22 @@ where
 		}
 	}
 
+	/// The call for an envelope ([`eth`]) and its transaction hash, or `None` if the envelope is
+	/// malformed: for [`PqTransactionApi::convert_pq_transaction`].
+	pub fn from_envelope(envelope: &[u8]) -> Option<(Self, H256)> {
+		let (transaction, signature, public, authorizations) = eth::decode_envelope(envelope)?;
+		let hash = transaction.hash();
+		let authorizations = authorizations.try_into().ok()?;
+		Some((Call::transact { transaction, signature, public, authorizations }, hash))
+	}
+
 	fn record(&self) -> Option<(TransactionV3, pallet_evm::EvmConfig)> {
-		let Call::transact { transaction, public, .. } = self else { return None };
+		let Call::transact { transaction, public, authorizations, .. } = self else { return None };
 		// `check_self_contained` already refused a record without a PQ sender.
 		let (from, scheme) =
 			eth::record_sender(transaction).unwrap_or((H160::zero(), PqScheme::SlhDsaSha2_192s));
 		let init = public.is_some() && !PqAccountOf::<T>::contains_key(T::AccountId::from(from));
-		let extra = Pallet::<T>::transaction_extra_gas(scheme, public.is_some(), init);
+		let extra = Pallet::<T>::checked_extra_gas(scheme, public.is_some(), init, authorizations);
 		Some((TransactionV3::EIP1559(transaction.clone()), Pallet::<T>::evm_config(extra)))
 	}
 }

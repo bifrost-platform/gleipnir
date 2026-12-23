@@ -418,7 +418,7 @@ mod eth_transactions {
 	use pallet_evm::{GasWeightMapping, TransactionValidationError};
 	use pallet_pq_account::PqAccountInfo;
 	use parity_scale_codec::Encode;
-	use pq_signatures::eth;
+	use pq_signatures::eth::{self, PqAuthorization};
 	use sp_core::{ecdsa, Pair, H160, U256};
 	use sp_runtime::{
 		traits::Dispatchable,
@@ -463,17 +463,45 @@ mod eth_transactions {
 		key: &TestKey,
 		public: Option<&[u8]>,
 	) -> Call<Test> {
+		signed_with(tx, from, key, public, &[])
+	}
+
+	/// [`signed_with_key`], with `authorizations`.
+	fn signed_with(
+		tx: EIP1559Transaction,
+		from: AccountId,
+		key: &TestKey,
+		public: Option<&[u8]>,
+		authorizations: &[PqAuthorization],
+	) -> Call<Test> {
 		let (from, scheme) = (h160(from), key.scheme());
-		let sig = key.sign(&eth::signing_message(&tx, from, scheme, public));
-		let (transaction, signature, public) =
-			eth::decode_envelope(&eth::encode_envelope(&tx, from, scheme, &sig, public)).unwrap();
-		Call::transact { transaction, signature, public }
+		let sig = key.sign(&eth::signing_message(&tx, from, scheme, public, authorizations));
+		let envelope = eth::encode_envelope(&tx, from, scheme, &sig, public, authorizations);
+		Call::from_envelope(&envelope).unwrap().0
+	}
+
+	/// `authority`'s authorization, signed by `key`, to delegate to `address`.
+	fn authorization(
+		authority: AccountId,
+		key: &TestKey,
+		address: H160,
+		nonce: u64,
+	) -> PqAuthorization {
+		let (authority, scheme) = (h160(authority), key.scheme());
+		let msg = eth::authorization_message(CHAIN_ID, address, nonce, authority, scheme);
+		let signature = key.sign(&msg).try_into().unwrap();
+		PqAuthorization { chain_id: CHAIN_ID, address, nonce, authority, scheme, signature }
 	}
 
 	/// A correctly sized signature that does not verify, for checks that come before the verify.
 	fn unsigned(tx: EIP1559Transaction, scheme: PqScheme) -> Call<Test> {
 		let signature = vec![0u8; scheme.signature_len()].try_into().unwrap();
-		Call::transact { transaction: tx, signature, public: None }
+		Call::transact {
+			transaction: tx,
+			signature,
+			public: None,
+			authorizations: Default::default(),
+		}
 	}
 
 	fn check(call: &Call<Test>) -> Result<H160, TransactionValidityError> {
@@ -529,7 +557,7 @@ mod eth_transactions {
 	}
 
 	/// An EIP-7702 authorization by `pair`.
-	fn authorization(pair: &ecdsa::Pair) -> AuthorizationListItem {
+	fn ecdsa_authorization(pair: &ecdsa::Pair) -> AuthorizationListItem {
 		let mut item = AuthorizationListItem {
 			chain_id: CHAIN_ID,
 			address: H160::repeat_byte(0xde),
@@ -610,17 +638,18 @@ mod eth_transactions {
 		new_test_ext().execute_with(|| {
 			let (sender, from) = ecdsa_account(1);
 			let (signer, authority) = ecdsa_account(2);
-			let call = delegation(&sender, vec![authorization(&signer)]);
+			let call = delegation(&sender, vec![ecdsa_authorization(&signer)]);
 			// No authorization is recovered from a list over Frontier's limit, or below the base
 			// fee, where a zero fee would let an empty account pass the balance check...
-			let too_many = delegation_with(&sender, vec![authorization(&signer); 256], |tx| {
-				tx.gas_limit = 10_000_000.into()
-			});
+			let too_many =
+				delegation_with(&sender, vec![ecdsa_authorization(&signer); 256], |tx| {
+					tx.gas_limit = 10_000_000.into()
+				});
 			assert_eq!(
 				check_ecdsa(&too_many),
 				Err(custom(TransactionValidationError::AuthorizationListTooLarge))
 			);
-			let free = delegation_with(&sender, vec![authorization(&signer)], |tx| {
+			let free = delegation_with(&sender, vec![ecdsa_authorization(&signer)], |tx| {
 				tx.max_fee_per_gas = U256::zero()
 			});
 			assert_eq!(check_ecdsa(&free), Err(custom(TransactionValidationError::GasPriceTooLow)));
@@ -629,7 +658,7 @@ mod eth_transactions {
 			<Balances as Mutate<AccountId>>::set_balance(&from.into(), 1_000_000);
 			assert_eq!(check_ecdsa(&call), Ok(from));
 			// ...and a gas limit that covers 25,000 gas per authorization.
-			let many = delegation(&sender, vec![authorization(&signer); 5]);
+			let many = delegation(&sender, vec![ecdsa_authorization(&signer); 5]);
 			assert_eq!(check_ecdsa(&many), Err(custom(TransactionValidationError::GasLimitTooLow)));
 
 			disable_ecdsa_of(authority);
@@ -657,28 +686,30 @@ mod eth_transactions {
 	fn envelope_and_record_layout() {
 		let key = TestKey::ml(1);
 		let tx = transfer(ALICE, MlDsa65);
-		let sig = key.sign(&eth::signing_message(&tx, h160(ALICE), MlDsa65, None));
-		let envelope = eth::encode_envelope(&tx, h160(ALICE), MlDsa65, &sig, None);
+		let sig = key.sign(&eth::signing_message(&tx, h160(ALICE), MlDsa65, None, &[]));
+		let envelope = eth::encode_envelope(&tx, h160(ALICE), MlDsa65, &sig, None, &[]);
 		assert_eq!(envelope[0], 0x50);
 
-		let (record, signature, public) = eth::decode_envelope(&envelope).unwrap();
+		let (record, signature, public, authorizations) = eth::decode_envelope(&envelope).unwrap();
 		assert_eq!(record, tx);
 		assert_eq!(signature.to_vec(), sig);
-		assert_eq!(public, None);
+		assert_eq!((public, authorizations), (None, vec![]));
 
 		// A 13th item is the attached public key; the record, so the hash, is the same.
-		let with_key = eth::encode_envelope(&tx, h160(ALICE), MlDsa65, &sig, Some(&key.public()));
-		let (keyed_record, _, public) = eth::decode_envelope(&with_key).unwrap();
+		let with_key =
+			eth::encode_envelope(&tx, h160(ALICE), MlDsa65, &sig, Some(&key.public()), &[]);
+		let (keyed_record, _, public, _) = eth::decode_envelope(&with_key).unwrap();
 		assert_eq!(keyed_record, record);
 		assert_eq!(public.unwrap().to_vec(), key.public());
-		// A 14th item, or a key longer than any scheme's, is malformed.
+		// A 14th item that is not authorizations, or a key longer than any scheme's, is malformed.
 		let mut s = rlp::RlpStream::new_list(14);
 		for item in rlp::Rlp::new(&with_key[1..]).iter() {
 			s.append_raw(item.as_raw(), 1);
 		}
 		s.append(&0u8);
 		assert!(eth::decode_envelope(&[&[0x50][..], &s.out()].concat()).is_none());
-		let too_long = eth::encode_envelope(&tx, h160(ALICE), MlDsa65, &sig, Some(&[1; 1_953]));
+		let too_long =
+			eth::encode_envelope(&tx, h160(ALICE), MlDsa65, &sig, Some(&[1; 1_953]), &[]);
 		assert!(eth::decode_envelope(&too_long).is_none());
 
 		// v = 0, r = "pq-account1" ‖ scheme id ‖ from, s = 1.
@@ -803,6 +834,7 @@ mod eth_transactions {
 				transaction: tx(),
 				signature: vec![0; 10].try_into().unwrap(),
 				public: None,
+				authorizations: Default::default(),
 			};
 			assert_eq!(check(&short), Err(custom(TransactionValidationError::InvalidSignature)));
 
@@ -832,6 +864,7 @@ mod eth_transactions {
 					transaction,
 					signature: signature.clone(),
 					public: None,
+					authorizations: Default::default(),
 				};
 				assert_eq!(check(&call), Err(custom(TransactionValidationError::InvalidSignature)));
 			}
@@ -840,7 +873,12 @@ mod eth_transactions {
 				TransactionSignature::new(false, H256::repeat_byte(1), H256::repeat_byte(1))
 					.unwrap();
 			let ecdsa = EIP1559Transaction { signature: ecdsa_signature, ..transaction };
-			let call = Call::<Test>::transact { transaction: ecdsa, signature, public: None };
+			let call = Call::<Test>::transact {
+				transaction: ecdsa,
+				signature,
+				public: None,
+				authorizations: Default::default(),
+			};
 			assert_eq!(check(&call), Err(custom(TransactionValidationError::InvalidSignature)));
 		});
 	}
@@ -900,7 +938,7 @@ mod eth_transactions {
 				16 * 48 + 146 * pallet_pq_account::init_storage_bytes(SlhDsaSha2_192s)
 			);
 			let extra =
-				|attached, init| PqTransaction::transaction_extra_gas(MlDsa65, attached, init);
+				|attached, init| PqTransaction::transaction_extra_gas(MlDsa65, attached, init, &[]);
 			assert_eq!(extra(false, false), ML_EXTRA_GAS);
 			assert_eq!(extra(true, false), ML_EXTRA_GAS + ML_KEY_GAS);
 			assert_eq!(extra(true, true), ML_EXTRA_GAS + ML_INIT_GAS);
@@ -945,6 +983,7 @@ mod eth_transactions {
 				transaction,
 				signature,
 				public: Some(key.public().try_into().unwrap()),
+				authorizations: Default::default(),
 			};
 			assert_eq!(check(&added), Err(custom(TransactionValidationError::InvalidSignature)));
 
@@ -971,6 +1010,225 @@ mod eth_transactions {
 			assert_eq!(used(1), 21_000 + ML_EXTRA_GAS + ML_KEY_GAS);
 			assert_ok!(apply(signed(tx(2), who, &key)));
 			assert_eq!(used(2), 21_000 + ML_EXTRA_GAS);
+		});
+	}
+
+	/// EIP-7702's gas per authorization, and its refund when the authority already exists.
+	const PER_AUTHORIZATION: u64 = 25_000;
+	const EXISTING_REFUND: u64 = 25_000 - 12_500;
+
+	#[test]
+	fn envelope_with_authorizations() {
+		let key = TestKey::ml(1);
+		let tx = transfer(ALICE, MlDsa65);
+		let auth = authorization(BOB, &TestKey::ml(2), H160::repeat_byte(7), 0);
+		let encode = |public: Option<&[u8]>, authorizations: &[PqAuthorization]| {
+			let sig =
+				key.sign(&eth::signing_message(&tx, h160(ALICE), MlDsa65, public, authorizations));
+			eth::encode_envelope(&tx, h160(ALICE), MlDsa65, &sig, public, authorizations)
+		};
+
+		// 14 items: the 13th is empty without a key; the record, so the hash, is the same.
+		let (record, _, public, authorizations) =
+			eth::decode_envelope(&encode(None, &[auth.clone()])).unwrap();
+		assert_eq!((record, public, authorizations), (tx.clone(), None, vec![auth.clone()]));
+		let (_, _, public, authorizations) =
+			eth::decode_envelope(&encode(Some(&key.public()), &[auth.clone()])).unwrap();
+		assert_eq!(public.unwrap().to_vec(), key.public());
+		assert_eq!(authorizations, vec![auth.clone()]);
+
+		// At least one authorization and at most 8, each of 6 items.
+		let with_list = |list: &[u8]| {
+			let mut s = rlp::RlpStream::new_list(14);
+			for item in rlp::Rlp::new(&encode(None, &[]).as_slice()[1..]).iter() {
+				s.append_raw(item.as_raw(), 1);
+			}
+			s.append_empty_data();
+			s.append_raw(list, 1);
+			[&[0x50][..], &s.out()].concat()
+		};
+		let list = |items: &[PqAuthorization], fields: usize| {
+			let mut s = rlp::RlpStream::new_list(items.len());
+			for item in items {
+				s.begin_list(fields);
+				s.append(&item.chain_id).append(&item.address).append(&item.nonce);
+				s.append(&item.authority).append(&1u8);
+				if fields == 6 {
+					s.append(&&item.signature[..]);
+				}
+			}
+			s.out().to_vec()
+		};
+		assert!(eth::decode_envelope(&with_list(&list(&[auth.clone()], 6))).is_some());
+		assert!(eth::decode_envelope(&with_list(&list(&[], 6))).is_none());
+		assert!(eth::decode_envelope(&with_list(&list(&vec![auth.clone(); 9], 6))).is_none());
+		assert!(eth::decode_envelope(&with_list(&list(&[auth], 5))).is_none());
+	}
+
+	#[test]
+	fn a_pq_authorization_delegates_its_authority() {
+		new_test_ext().execute_with(|| {
+			let alice = register_ml(ALICE);
+			let (bob, bob_recovery) = (TestKey::ml(2), TestKey::slh(2));
+			assert_ok!(register(
+				BOB,
+				vec![new_key(BOB, &bob, Routine), new_key(BOB, &bob_recovery, Recovery)]
+			));
+			// Seven transactions of 300,000 to 600,000 gas.
+			assert_ok!(Balances::force_set_balance(RuntimeOrigin::root(), ALICE, 10_000_000));
+			let target = H160::repeat_byte(7);
+			let gas_limit = 21_000 + 2 * ML_EXTRA_GAS + PER_AUTHORIZATION;
+			let tx = |nonce: u64| EIP1559Transaction {
+				nonce: nonce.into(),
+				gas_limit: gas_limit.into(),
+				..transfer(ALICE, MlDsa65)
+			};
+			let used = |index: u32| {
+				let receipt = |index| match pallet_ethereum::Pending::<Test>::get(index) {
+					Some((_, _, ethereum::ReceiptV4::EIP1559(receipt))) =>
+						receipt.used_gas.as_u64(),
+					_ => panic!("no EIP-1559 receipt"),
+				};
+				receipt(index) - index.checked_sub(1).map_or(0, receipt)
+			};
+			let delegation = |address: H160| [&[0xef, 0x01, 0x00][..], address.as_bytes()].concat();
+
+			// Bob's Routine key signs; Alice sends and pays, less the refund for an existing
+			// authority, as in EIP-7702.
+			let auth = authorization(BOB, &bob, target, 0);
+			assert_ok!(apply(signed_with(tx(0), ALICE, &alice, None, &[auth.clone()])));
+			assert_eq!(pallet_evm::AccountCodes::<Test>::get(h160(BOB)), delegation(target));
+			assert_eq!(System::account_nonce(BOB), 1);
+			assert_eq!(used(0), gas_limit - EXISTING_REFUND);
+
+			// Skipped, but paid for: a stale nonce, a key that is not the authority's Routine key.
+			let other = H160::repeat_byte(8);
+			let skipped =
+				[authorization(BOB, &bob, other, 0), authorization(BOB, &alice, other, 1)];
+			for (index, auth) in skipped.into_iter().enumerate() {
+				let nonce = index as u64 + 1;
+				assert_ok!(apply(signed_with(tx(nonce), ALICE, &alice, None, &[auth])));
+				assert_eq!(used(nonce as u32), gas_limit);
+			}
+			assert_eq!(pallet_evm::AccountCodes::<Test>::get(h160(BOB)), delegation(target));
+
+			// The sender delegates itself with the nonce after its transaction's, and the
+			// delegation stays when the call reverts.
+			let reverts = H160::repeat_byte(9);
+			pallet_evm::AccountCodes::<Test>::insert(reverts, vec![0x60, 0, 0x60, 0, 0xfd]);
+			let call = EIP1559Transaction { action: TransactionAction::Call(reverts), ..tx(3) };
+			let own = authorization(ALICE, &alice, target, 4);
+			assert_ok!(apply(signed_with(call, ALICE, &alice, None, &[own])));
+			let (_, _, receipt) = pallet_ethereum::Pending::<Test>::get(3).unwrap();
+			let ethereum::ReceiptV4::EIP1559(receipt) = receipt else { panic!("not EIP-1559") };
+			assert_eq!(receipt.status_code, 0);
+			assert_eq!(pallet_evm::AccountCodes::<Test>::get(h160(ALICE)), delegation(target));
+			assert_eq!(System::account_nonce(ALICE), 5);
+
+			// Delegating to the zero address clears the code.
+			let clear = authorization(BOB, &bob, H160::zero(), 1);
+			assert_ok!(apply(signed_with(tx(5), ALICE, &alice, None, &[clear])));
+			assert!(pallet_evm::AccountCodes::<Test>::get(h160(BOB)).is_empty());
+
+			// The Recovery key does not delegate: it only manages keys.
+			let gas_limit = 21_000 + ML_EXTRA_GAS + SLH_EXTRA_GAS + PER_AUTHORIZATION;
+			let recovery = authorization(BOB, &bob_recovery, target, 2);
+			let tx = EIP1559Transaction { gas_limit: gas_limit.into(), ..tx(6) };
+			assert_ok!(apply(signed_with(tx, ALICE, &alice, None, &[recovery])));
+			// The sixth in the block: the self-delegation took nonce 4.
+			assert_eq!(used(5), gas_limit);
+			assert!(pallet_evm::AccountCodes::<Test>::get(h160(BOB)).is_empty());
+		});
+	}
+
+	#[test]
+	fn a_new_pq_account_can_delegate_itself_in_its_first_transaction() {
+		new_test_ext().execute_with(|| {
+			let key = TestKey::ml(3);
+			let who = AccountId::from(pq_signatures::pq_address(MlDsa65, &key.public()));
+			assert_ok!(Balances::force_set_balance(RuntimeOrigin::root(), who, 10_000_000));
+			let gas_limit = 21_000 + 2 * ML_EXTRA_GAS + ML_INIT_GAS + PER_AUTHORIZATION;
+			let tx = EIP1559Transaction { gas_limit: gas_limit.into(), ..transfer(who, MlDsa65) };
+			let target = H160::repeat_byte(7);
+			// Its key is set before the authorization is checked; the transaction takes nonce 0.
+			let own = authorization(who, &key, target, 1);
+			assert_ok!(apply(signed_with(tx, who, &key, Some(&key.public()), &[own])));
+			assert_eq!(
+				pallet_evm::AccountCodes::<Test>::get(h160(who)),
+				[&[0xef, 0x01, 0x00][..], target.as_bytes()].concat()
+			);
+		});
+	}
+
+	#[test]
+	fn authorizations_are_checked_for_their_shape_and_covered_by_the_signature() {
+		new_test_ext().execute_with(|| {
+			let alice = register_ml(ALICE);
+			let auth = authorization(BOB, &TestKey::ml(2), H160::repeat_byte(7), 0);
+			let gas_limit = 21_000 + 2 * ML_EXTRA_GAS + PER_AUTHORIZATION;
+			let tx = EIP1559Transaction { gas_limit: gas_limit.into(), ..transfer(ALICE, MlDsa65) };
+			let with = |tx: EIP1559Transaction, auth: &PqAuthorization| {
+				signed_with(tx, ALICE, &alice, None, &[auth.clone()])
+			};
+			assert_eq!(check(&with(tx.clone(), &auth)), Ok(h160(ALICE)));
+
+			let short =
+				PqAuthorization { signature: vec![0; 10].try_into().unwrap(), ..auth.clone() };
+			let cases = [
+				(
+					with(
+						EIP1559Transaction { action: TransactionAction::Create, ..tx.clone() },
+						&auth,
+					),
+					InvalidTransaction::Call.into(),
+				),
+				(
+					with(EIP1559Transaction { max_fee_per_gas: 0.into(), ..tx.clone() }, &auth),
+					custom(TransactionValidationError::GasPriceTooLow),
+				),
+				(with(tx.clone(), &short), custom(TransactionValidationError::InvalidSignature)),
+				(
+					with(
+						EIP1559Transaction { gas_limit: (gas_limit - 1).into(), ..tx.clone() },
+						&auth,
+					),
+					custom(TransactionValidationError::GasLimitTooLow),
+				),
+			];
+			for (call, error) in cases {
+				assert_eq!(check(&call), Err(error));
+			}
+
+			// The pool's and the block's checks count EIP-7702's gas per authorization.
+			let data = EIP1559Transaction { input: vec![1; 100], ..tx.clone() };
+			let call = with(data, &auth);
+			assert_ok!(check(&call));
+			let info = RuntimeCall::from(call.clone()).get_dispatch_info();
+			assert_eq!(
+				call.validate_self_contained(&h160(ALICE), &info, 0),
+				Some(Err(custom(TransactionValidationError::GasLimitTooLow)))
+			);
+
+			// The sender's signature covers the authorizations.
+			let Call::transact { transaction, signature, .. } = with(tx, &auth);
+			let other = PqAuthorization { address: H160::repeat_byte(8), ..auth };
+			let swapped = Call::<Test>::transact {
+				transaction,
+				signature,
+				public: None,
+				authorizations: vec![other].try_into().unwrap(),
+			};
+			assert_eq!(check(&swapped), Err(custom(TransactionValidationError::InvalidSignature)));
+
+			assert_eq!(
+				PqTransaction::transaction_extra_gas(
+					MlDsa65,
+					false,
+					false,
+					&[authorization(BOB, &TestKey::slh(3), H160::zero(), 0)]
+				),
+				ML_EXTRA_GAS + SLH_EXTRA_GAS
+			);
 		});
 	}
 }

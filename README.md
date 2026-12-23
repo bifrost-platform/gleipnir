@@ -20,6 +20,7 @@ A large enough quantum computer breaks ECDSA, and with it every account on an EV
 - 🔑 **Same address, new keys.** An account registers PQ public keys next to its ECDSA key.
 - 🆕 **PQ-only accounts.** An account can start from a PQ key alone; its first transaction creates it.
 - ⛓️ **Substrate and Ethereum transactions.** Sign extrinsics with a PQ key, or send PQ-signed transactions with `eth_sendRawTransaction`. They land in EVM blocks as standard EIP-1559 records with receipts and logs, so explorers, indexers and wallets keep working.
+- 🪪 **EIP-7702 with PQ keys.** A PQ transaction can carry EIP-7702 authorizations signed by PQ keys, so a PQ account can delegate to a smart-wallet contract.
 - 🛡️ **Roles and recovery.** Routine keys sign transactions; an optional Recovery key, ideally of another scheme, only manages keys.
 - 🔒 **Turn ECDSA off.** An account can switch its own ECDSA off for good, and governance can switch it off for every account from a set block (the freeze). Its ECDSA transactions, EIP-7702 authorizations and `ecrecover` results then stop counting.
 - 🧩 **Any signature scheme.** Nothing outside one enum assumes an algorithm: keys, addresses, transactions and precompiles name a scheme by a one-byte ID. Adding a scheme is purely additive, and governance can switch off a broken one chain-wide.
@@ -244,9 +245,7 @@ fn check_self_contained(&self) -> Option<Result<H160, TransactionValidityError>>
 ```rust
 impl pallet_pq_transaction::PqTransactionApi<Block> for Runtime {
     fn convert_pq_transaction(envelope: Vec<u8>) -> Option<(<Block as BlockT>::Extrinsic, H256)> {
-        let (transaction, signature, public) = pq_signatures::eth::decode_envelope(&envelope)?;
-        let hash = transaction.hash();
-        let call = pallet_pq_transaction::Call::<Runtime>::transact { transaction, signature, public };
+        let (call, hash) = pallet_pq_transaction::Call::<Runtime>::from_envelope(&envelope)?;
         Some((UncheckedExtrinsic::new_bare(call.into()), hash))
     }
 }
@@ -293,6 +292,7 @@ and require `pallet_pq_transaction::PqTransactionApi<Block>` from the runtime AP
 | Key change | an existing key | `"pq-account/auth/v1" ‖ genesisHash ‖ account ‖ nonce (u32 LE) ‖ SCALE(action)` |
 | Substrate transaction | a Routine key | `"pq-account/tx/v1" ‖ account ‖ blake2_256(version ‖ call ‖ extension data) [‖ publicKey]` |
 | Ethereum transaction | a Routine key | `"pq-account/eth-tx/v1" ‖ keccak256(0x50 ‖ RLP(envelope items without pqSignature))` |
+| EIP-7702 authorization | the authority's Routine key | `"pq-account/eth-auth/v1" ‖ keccak256(RLP([chainId, address, nonce, authority, scheme]))` |
 | Contract message | a Routine key, or any key for `verifyWithKey` | `"pq-account/msg/v1" ‖ hash` |
 
 A key-change `action` is `0x00 ‖ scheme ‖ role ‖ keccak256(publicKey)` to set a key, `0x01 ‖ scheme` to remove one and `0x02` to turn ECDSA off.
@@ -338,8 +338,12 @@ Before scheduling the freeze:
 
 ```
 envelope = 0x50 ‖ RLP([chainId, nonce, maxPriorityFeePerGas, maxFeePerGas, gasLimit,
-                       to, value, data, accessList, from, scheme, pqSignature (, publicKey)])
+                       to, value, data, accessList, from, scheme, pqSignature
+                       (, publicKey (, authorizationList))])
+authorization = [chainId, address, nonce, authority, scheme, signature]
 ```
+
+With authorizations, `publicKey` is empty when there is none.
 
 The node turns the envelope into `PqTransaction::transact`. The EVM block records it as the EIP-1559 transaction with the same fields and this signature:
 
@@ -349,7 +353,7 @@ The node turns the envelope into `PqTransaction::transact`. The EVM block record
 | `r` | `"pq-account1"` (11 B) ‖ `scheme` (1 B) ‖ `from` (20 B) |
 | `s` | `1` |
 
-Its EIP-1559 hash is the transaction hash everywhere: the pool, the result of `eth_sendRawTransaction`, the block and the receipt. The PQ signature itself stays in the extrinsic. The envelope and record layouts are frozen for type `0x50`.
+Its EIP-1559 hash is the transaction hash everywhere: the pool, the result of `eth_sendRawTransaction`, the block and the receipt. The PQ signature itself stays in the extrinsic. The envelope and record layouts are frozen for type `0x50`: new items may only be appended, as the authorizations were.
 
 The RPC shows the record as a type-2 transaction, which Ethereum libraries read, and adds these fields to its transaction object (`eth_getTransactionByHash`, `eth_getBlockByNumber` with full transactions, …):
 
@@ -359,8 +363,19 @@ The RPC shows the record as a type-2 transaction, which Ethereum libraries read,
 | `pqScheme` | the envelope's `scheme`: `"0x1"` ML-DSA-65, `"0x2"` SLH-DSA-SHA2-192s |
 | `pqSignature` | the envelope's `pqSignature` |
 | `pqPublicKey` | the envelope's `publicKey`, if it has one |
+| `pqAuthorizationList` | the envelope's authorizations, if it has any: `{chainId, address, nonce, authority, scheme, signature}` each |
 
-Its receipt adds `pqType` and `pqScheme`. The last two fields come from the block's body, so a node that no longer has it leaves them out. Ethereum libraries that build typed objects (ethers, web3.js) drop unknown fields; read them from the raw JSON-RPC response. The names avoid the standard ones on purpose: ethers fails on a `signature` or `authorizationList` it cannot read as ECDSA.
+Its receipt adds `pqType` and `pqScheme`. The last three fields come from the block's body, so a node that no longer has it leaves them out. Ethereum libraries that build typed objects (ethers, web3.js) drop unknown fields; read them from the raw JSON-RPC response. viem and web3.py keep them. The names avoid the standard ones on purpose: ethers fails on a `signature` or `authorizationList` it cannot read as ECDSA.
+
+### EIP-7702 authorizations
+
+A PQ transaction can carry from 1 to 8 authorizations, each signed by its authority's Routine key. They work as EIP-7702's, which name no authority because they recover it from the ECDSA signature:
+
+- The EVM applies each one before the call, and keeps it if the call reverts. It skips one whose `chainId` is neither `0` nor the chain's, whose `nonce` is not the authority's account nonce, or whose authority has contract code. Applying one increments the authority's nonce: a sender that authorizes itself signs the nonce after its transaction's.
+- One with a bad signature, or by an account without a Routine key of its `scheme`, is skipped too. Signatures are verified when the transaction is applied, so the sender pays for every authorization, applied or not.
+- The transaction must be a call, and its `maxFeePerGas` at least the base fee.
+- An account whose ECDSA is off, a PQ-only one included, can delegate this way: its PQ key chooses the code. An account with code still cannot turn its ECDSA off.
+- A new PQ account's first transaction can authorize the account itself: the key it carries is set first.
 
 ### Gas
 
@@ -368,11 +383,12 @@ Its receipt adds `pqType` and `pqScheme`. The last two fields come from the bloc
 |------|-----|--------------------:|
 | `txExtraGas(scheme)` | verify weight as gas + 16 per signature byte | 117,744 |
 | `initExtraGas(scheme)` | 16 per public-key byte + storage gas of the stored bytes | 317,830 |
+| per authorization | `txExtraGas` of its scheme + EIP-7702's 25,000 (12,500 back if the authority exists) | 142,744 |
 | `ecrecover` (`GatedECRecover`) | 3,000 + one storage read as gas when it recovers a signer | 7,000 |
 
 The template uses bifrost's gas model: `RocksDbWeight`, 160 M gas per second of weight (6,250 ps per gas), a 60 M block gas limit, 146 storage gas per byte and no proof-size gas (`GasLimitPovSizeRatio = 0`, right for a solochain; a parachain sets it).
 
-Set the gas limit to `eth_estimateGas × margin + txExtraGas`, plus `initExtraGas` for a new account's transactions. Values depend on the chain's gas configuration: read them from the precompile instead of hard-coding them.
+Set the gas limit to `eth_estimateGas × margin + txExtraGas`, plus `initExtraGas` for a new account's transactions and the gas of each authorization. `eth_estimateGas` runs without the delegations: for a call into code an authorization sets, estimate with a state override of the authority's code. Values depend on the chain's gas configuration: read them from the precompile instead of hard-coding them.
 
 ### Weights
 
@@ -395,7 +411,7 @@ cargo build --release -p pq-template-node --features runtime-benchmarks
 - **Recovery keys.** If an account has no Recovery key and governance disables its only Routine scheme, the account can no longer change its keys. Register a Recovery key of a different scheme.
 - **Key changes from the EVM** require `msg.sender == tx.origin` and refuse `DELEGATECALL`, so a contract cannot change its caller's keys.
 - **Spam.** Cheap checks (lengths, key, nonce, balance) run before the signature is verified. An EIP-7702 transaction's authorizations are recovered only when there are at most 255 of them, its fee is at least the base fee and its sender can pay its gas limit; a refused one still costs a node up to 255 signer recoveries, as a geth pool spends on any EIP-7702 transaction.
-- **EIP-7702.** A transaction carrying an authorization by a blocked account is refused whole. EIP-7702 would skip just that authorization, which needs a change to the EVM.
+- **EIP-7702.** A transaction carrying an authorization by a blocked account is refused whole. EIP-7702 would skip just that authorization, which needs a change to the EVM. A PQ transaction's authorizations are checked in the pool only for their shape (at most 8, signature lengths, gas, fee); their signatures are verified when it is applied, at the sender's cost, so they cost a node nothing to refuse.
 - **Reporting.** Report vulnerabilities privately, as [SECURITY.md](SECURITY.md) explains.
 
 ## Dependencies

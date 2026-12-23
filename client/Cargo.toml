@@ -15,9 +15,7 @@ pallet-pq-transaction = { workspace = true, features = ["std"] }
 parity-scale-codec = { workspace = true, features = ["std"] }
 pq-signatures = { workspace = true, features = ["std"] }
 sc-client-api = { workspace = true }
+serde_json = { workspace = true, features = ["std"] }
 sp-api = { workspace = true, features = ["default"] }
 sp-core = { workspace = true, features = ["default"] }
 sp-runtime = { workspace = true, features = ["default"] }
-
-[dev-dependencies]
-serde_json = { workspace = true, features = ["std"] }

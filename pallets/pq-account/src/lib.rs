@@ -196,7 +196,9 @@ pub mod pallet {
 
 		/// Accounts with EVM code. A signing account has code only through an EIP-7702
 		/// delegation, whose code may accept other keys, so such an account cannot disable ECDSA
-		/// until it undelegates. `pallet_pq_transaction::HasEvmCode`, or `Nothing` without an EVM.
+		/// until it undelegates. Once ECDSA is off, the account may still delegate with a PQ
+		/// authorization (`pallet_pq_transaction`): its PQ key then chooses the code.
+		/// `pallet_pq_transaction::HasEvmCode`, or `Nothing` without an EVM.
 		type HasCode: Contains<Self::AccountId>;
 
 		/// Accounts that must hold PQ keys before the ECDSA freeze can be scheduled, so the chain
