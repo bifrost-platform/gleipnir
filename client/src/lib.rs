@@ -22,8 +22,10 @@
 //! the node no longer has the block's body.
 //!
 //! `eth_call` and `eth_estimateGas` take a request's PQ authorizations in `pqAuthorizationList`,
-//! in the form above. Its `scheme` and `signature` may be left out, as they are not checked: the
-//! RPC applies an authorization as a transaction would (chain id, nonce, no other code).
+//! in the form above, at most `MAX_PQ_AUTHORIZATIONS`. Its `scheme` and `signature` may be left
+//! out, as they are not checked: the RPC applies an authorization as a transaction would (chain
+//! id, nonce, no other code), and raises its authority's nonce if the `RuntimeStorageOverride`
+//! can write storage. A contract creation that carries any is refused.
 
 use std::{collections::BTreeMap, marker::PhantomData};
 

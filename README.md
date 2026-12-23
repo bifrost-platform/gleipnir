@@ -376,7 +376,7 @@ The RPC shows the record as a type-2 transaction, which Ethereum libraries read,
 
 Its receipt adds `pqType` and `pqScheme`. The last three fields come from the block's body, so a node that no longer has it leaves them out. Ethereum libraries that build typed objects (ethers, web3.js) drop unknown fields; read them from the raw JSON-RPC response. viem and web3.py keep them. The names avoid the standard ones on purpose: ethers fails on a `signature` or `authorizationList` it cannot read as ECDSA.
 
-An `eth_call` or `eth_estimateGas` request takes PQ authorizations in a `pqAuthorizationList` field of the same form; `scheme` and `signature` may be left out, as they are not checked. The RPC applies each as the transaction would (its chain ID, the authority's nonce, an authority with no code but a delegation), so the call runs the delegated code.
+An `eth_call` or `eth_estimateGas` request takes PQ authorizations in a `pqAuthorizationList` field of the same form; `scheme` and `signature` may be left out, as they are not checked. The RPC applies each as the transaction would (its chain ID, the authority's nonce, an authority with no code but a delegation), so the call runs the delegated code. Each applied authorization also raises its authority's nonce, if the node's `RuntimeStorageOverride` can write storage, as Frontier's `SystemAccountId20StorageOverride` does. A request takes at most 8, and a contract creation that carries any is refused.
 
 ### EIP-7702 authorizations
 
@@ -431,9 +431,9 @@ cargo build --release -p pq-template-node --features runtime-benchmarks
 
 polkadot-sdk and Frontier come from bifrost-platform's forks, branch `bifrost-polkadot-stable2611`. The Ethereum transaction path needs hooks the Frontier fork adds for transactions not authorized by ECDSA:
 
-- `EthConfig::convert_raw_transaction`, `pending_sender`, `transaction_fields` and `receipt_fields`,
+- `EthConfig::convert_raw_transaction`, `pending_sender`, `transaction_fields`, `receipt_fields` and `request_authorizations`,
 - `TxPool::replace_config`,
-- `pallet_ethereum`'s `*_with_config` functions,
+- `pallet_ethereum`'s `*_with_config` functions, and `pallet_evm`'s `Runner::call_with_authorities`, which applies authorizations the runtime checked,
 - a fifth type parameter on `fp_self_contained::UncheckedExtrinsic`, for extension versions beyond 0.
 
 A node using these crates must take polkadot-sdk and Frontier from the same sources.
@@ -441,7 +441,7 @@ A node using these crates must take polkadot-sdk and Frontier from the same sour
 All crates share one version. Take them from the same git tag:
 
 ```toml
-pallet-pq-account = { git = "https://github.com/bifrost-platform/gleipnir", tag = "v0.1.0", default-features = false }
+pallet-pq-account = { git = "https://github.com/bifrost-platform/gleipnir", tag = "v0.2.1", default-features = false }
 ```
 
 Before 1.0, a minor release (0.1 → 0.2) may break the API, storage or signed formats, or move to a new polkadot-sdk release. A patch release (0.1.0 → 0.1.1) does not.
@@ -450,7 +450,7 @@ Before 1.0, a minor release (0.1 → 0.2) may break the API, storage or signed f
 
 ```sh
 cargo test -p pq-signatures -p pallet-pq-account -p pallet-pq-transaction \
-  -p precompile-pq-account -p precompile-pq-verifier -p precompile-pq-transaction
+  -p precompile-pq-account -p precompile-pq-verifier -p precompile-pq-transaction -p pq-account-client
 cargo test -p pallet-pq-account --features runtime-benchmarks   # benchmark tests
 ```
 

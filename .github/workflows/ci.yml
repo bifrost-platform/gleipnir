@@ -39,6 +39,7 @@ jobs:
           cargo test --locked
           -p pq-signatures -p pallet-pq-account -p pallet-pq-transaction
           -p precompile-pq-account -p precompile-pq-verifier -p precompile-pq-transaction
+          -p pq-account-client
       - name: Test the benchmarks
         run: cargo test --locked -p pallet-pq-account --features runtime-benchmarks
       - name: Check the template runtime
