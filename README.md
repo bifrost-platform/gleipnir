@@ -99,7 +99,7 @@ flowchart TB
 | `precompile-pq-account` | [`precompiles/pq-account`](precompiles/pq-account) | Key management from the EVM: `registerKeys`, `setKey`, `removeKey`, `disableEcdsa`, `getAccount`, `getKey`. `GatedECRecover`, the `ecrecover` that honours the ECDSA switch-off. |
 | `precompile-pq-verifier` | [`precompiles/pq-verifier`](precompiles/pq-verifier) | Signature checks for contracts: `verify`, `verifyWithKey`. |
 | `precompile-pq-transaction` | [`precompiles/pq-transaction`](precompiles/pq-transaction) | `txExtraGas`, `initExtraGas`: the extra gas a wallet adds to `eth_estimateGas`. |
-| `pq-account-client` | [`client`](client) | Node side: lets the Ethereum RPC and transaction pool accept PQ transactions, and adds their PQ signatures to the RPC's transaction objects. |
+| `pq-account-client` | [`client`](client) | Node side: lets the Ethereum RPC and transaction pool accept PQ transactions, adds their PQ signatures to the RPC's transaction objects, and applies the PQ authorizations of an `eth_call` or `eth_estimateGas` request. |
 | `pq-template-node`, `pq-template-runtime` | [`template`](template) | A minimal Frontier node with everything wired in. |
 
 Each precompile ships its Solidity interface in `src/interface.sol`.
@@ -376,6 +376,8 @@ The RPC shows the record as a type-2 transaction, which Ethereum libraries read,
 
 Its receipt adds `pqType` and `pqScheme`. The last three fields come from the block's body, so a node that no longer has it leaves them out. Ethereum libraries that build typed objects (ethers, web3.js) drop unknown fields; read them from the raw JSON-RPC response. viem and web3.py keep them. The names avoid the standard ones on purpose: ethers fails on a `signature` or `authorizationList` it cannot read as ECDSA.
 
+An `eth_call` or `eth_estimateGas` request takes PQ authorizations in a `pqAuthorizationList` field of the same form; `scheme` and `signature` may be left out, as they are not checked. The RPC applies each as the transaction would (its chain ID, the authority's nonce, an authority with no code but a delegation), so the call runs the delegated code.
+
 ### EIP-7702 authorizations
 
 A PQ transaction can carry from 1 to 8 authorizations, each signed by its authority's Routine key. They work as EIP-7702's, which name no authority because they recover it from the ECDSA signature:
@@ -399,7 +401,7 @@ The template uses bifrost's gas model: `RocksDbWeight`, 160 M gas per second of 
 
 The template wires its precompiles directly. A precompile set built from precompile-utils' `PrecompileAt` charges one more storage read on every precompile call, to check whether the caller is a contract. On such a chain `ecrecover` costs 11,000 when it recovers a signer (7,000 without Gleipnir), and `verify` and `verifyWithKey` cost 4,000 more than their weight.
 
-Set the gas limit to `eth_estimateGas × margin + txExtraGas`, plus `initExtraGas` for a new account's transactions and the gas of each authorization. `eth_estimateGas` runs without the transaction's authorizations, and the Frontier RPC it builds on ignores a state override there. A call into code that an authorization in the same transaction sets is estimated as a call to an account without code: estimate it once the delegation is in place, or add the delegate code's gas to the limit. Values depend on the chain's gas configuration: read them from the precompile instead of hard-coding them.
+Set the gas limit to `eth_estimateGas × margin + txExtraGas`, plus `initExtraGas` for a new account's transactions and the gas of each authorization. For a transaction that carries authorizations, put them in the `eth_estimateGas` request as `pqAuthorizationList`: the estimate then covers the code they delegate to, though not their own gas. Values depend on the chain's gas configuration: read them from the precompile instead of hard-coding them.
 
 ### Weights
 

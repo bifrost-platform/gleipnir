@@ -20,21 +20,28 @@
 //!
 //! The last three come from the extrinsic that carries the transaction, so they are missing when
 //! the node no longer has the block's body.
+//!
+//! `eth_call` and `eth_estimateGas` take a request's PQ authorizations in `pqAuthorizationList`,
+//! in the form above. Its `scheme` and `signature` may be left out, as they are not checked: the
+//! RPC applies an authorization as a transaction would (chain id, nonce, no other code).
 
 use std::{collections::BTreeMap, marker::PhantomData};
 
 use ethereum::EIP1559Transaction;
-use fc_rpc::{Carriers, EthereumTransaction};
+use fc_rpc::{Carriers, EthereumTransaction, RequestAuthorization};
 use fc_rpc_core::types::ExtraFields;
 use pallet_pq_transaction::PqTransactionApi;
 use parity_scale_codec::{Compact, Decode, DecodeAll, Encode};
 use pq_signatures::{
-	eth::{encode_envelope, pq_sender, record_sender, PqAuthorization, PQ_TX_TYPE},
+	eth::{
+		encode_envelope, pq_sender, record_sender, PqAuthorization, MAX_PQ_AUTHORIZATIONS,
+		PQ_TX_TYPE,
+	},
 	PqPublicKey, PqScheme, PqSignature,
 };
 use sc_client_api::BlockBackend;
 use sp_api::ProvideRuntimeApi;
-use sp_core::{bytes::to_hex, H160, H256};
+use sp_core::{bytes::to_hex, H160, H256, U256};
 use sp_runtime::traits::Block as BlockT;
 
 /// `Inner`, the node's own Ethereum RPC config, plus PQ transactions.
@@ -103,6 +110,58 @@ where
 			fields.extend(record_fields(scheme));
 		}
 		fields
+	}
+
+	fn request_authorizations(fields: &ExtraFields) -> Result<Vec<RequestAuthorization>, String> {
+		let mut authorizations = Inner::request_authorizations(fields)?;
+		if let Some(list) = fields.get("pqAuthorizationList") {
+			authorizations.extend(request_pq_authorizations(list)?);
+		}
+		Ok(authorizations)
+	}
+}
+
+/// The authorizations in a request's `pqAuthorizationList`.
+fn request_pq_authorizations(
+	list: &serde_json::Value,
+) -> Result<Vec<RequestAuthorization>, String> {
+	let items = list.as_array().ok_or("pqAuthorizationList: not a list")?;
+	if items.len() > MAX_PQ_AUTHORIZATIONS as usize {
+		return Err(format!("pqAuthorizationList: more than {MAX_PQ_AUTHORIZATIONS} items"));
+	}
+	items
+		.iter()
+		.map(|item| {
+			let field = |name: &str| {
+				item.get(name).ok_or_else(|| format!("pqAuthorizationList: no {name}"))
+			};
+			let address = |name: &str| {
+				serde_json::from_value(field(name)?.clone())
+					.map_err(|_| format!("pqAuthorizationList: invalid {name}"))
+			};
+			Ok(RequestAuthorization {
+				chain_id: quantity(field("chainId")?)?
+					.try_into()
+					.map_err(|_| "pqAuthorizationList: chainId over 64 bits".to_string())?,
+				address: address("address")?,
+				nonce: quantity(field("nonce")?)?,
+				authority: address("authority")?,
+			})
+		})
+		.collect()
+}
+
+/// A quantity: a hex string, as the RPC writes one, or a number.
+fn quantity(value: &serde_json::Value) -> Result<U256, String> {
+	let invalid = || format!("pqAuthorizationList: invalid quantity {value}");
+	match value {
+		serde_json::Value::Number(number) => number.as_u64().map(U256::from).ok_or_else(invalid),
+		serde_json::Value::String(text) => text
+			.strip_prefix("0x")
+			.filter(|digits| !digits.is_empty())
+			.and_then(|digits| U256::from_str_radix(digits, 16).ok())
+			.ok_or_else(invalid),
+		_ => Err(invalid()),
 	}
 }
 
@@ -328,5 +387,58 @@ mod tests {
 		assert_eq!(transact_arguments(&trailing, &TRANSACT), None);
 		assert_eq!(transact_arguments(&extrinsic(TRANSACT, 42u32), &TRANSACT), None);
 		assert_eq!(transact_arguments(&[], &TRANSACT), None);
+	}
+
+	#[test]
+	fn requests_carry_pq_authorizations() {
+		// The transaction object's form, and numbers, without a scheme or signature.
+		let list = json!([
+			{
+				"chainId": "0xbfc",
+				"address": "0x0505050505050505050505050505050505050505",
+				"nonce": "0x3",
+				"authority": "0x0606060606060606060606060606060606060606",
+				"scheme": "0x1",
+				"signature": "0x00",
+			},
+			{
+				"chainId": 0,
+				"address": "0x0000000000000000000000000000000000000000",
+				"nonce": 4,
+				"authority": "0x0606060606060606060606060606060606060606",
+			},
+		]);
+		assert_eq!(
+			request_pq_authorizations(&list),
+			Ok(vec![
+				RequestAuthorization {
+					chain_id: 0xbfc,
+					address: H160::repeat_byte(5),
+					nonce: 3.into(),
+					authority: H160::repeat_byte(6),
+				},
+				RequestAuthorization {
+					chain_id: 0,
+					address: H160::zero(),
+					nonce: 4.into(),
+					authority: H160::repeat_byte(6),
+				},
+			])
+		);
+
+		let item = |nonce: serde_json::Value| {
+			json!({
+				"chainId": "0x1",
+				"address": "0x0505050505050505050505050505050505050505",
+				"nonce": nonce,
+				"authority": "0x0606060606060606060606060606060606060606",
+			})
+		};
+		assert!(request_pq_authorizations(&json!([item(json!("0x"))])).is_err());
+		assert!(request_pq_authorizations(&json!([item(json!("3"))])).is_err());
+		assert!(request_pq_authorizations(&json!([{ "chainId": "0x1" }])).is_err());
+		assert!(request_pq_authorizations(&json!({})).is_err());
+		let nine = vec![item(json!("0x0")); MAX_PQ_AUTHORIZATIONS as usize + 1];
+		assert!(request_pq_authorizations(&serde_json::Value::Array(nine)).is_err());
 	}
 }
