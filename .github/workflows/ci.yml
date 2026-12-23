@@ -34,6 +34,8 @@ jobs:
       # The toolchain rust-toolchain.toml pins, installed before rust-cache reads it.
       - run: rustup toolchain install
       - uses: Swatinem/rust-cache@v2
+      # pq-account-client builds litep2p, whose build script needs protoc.
+      - run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
       - name: Test
         run: >-
           cargo test --locked
