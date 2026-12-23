@@ -38,6 +38,15 @@ The framework is scheme-agnostic. It ships with two NIST-standardized schemes as
 
 Both use the RustCrypto implementations ([`ml-dsa`](https://crates.io/crates/ml-dsa) 0.1.3, [`slh-dsa`](https://crates.io/crates/slh-dsa) 0.2.0, pinned) in pure mode with an empty context string. Domain separation lives in the signed messages. ID `0` is reserved for ECDSA.
 
+### Verification runs in the runtime
+
+PQ signatures are verified by `no_std` Rust compiled into the runtime (WASM), not by a node host function. ECDSA, by contrast, goes through the `secp256k1_ecdsa_recover` host function that `sp-io` provides.
+
+- **Ships with a runtime upgrade.** A new host function needs every node, archive and RPC nodes included, upgraded before the runtime that calls it, or they stop importing blocks.
+- **Nothing to keep forever.** Nodes keep every host function a past block called, to sync from genesis. A verification bug fixed in the runtime needs no new versioned host function.
+- **One implementation.** Every node runs the same WASM, so nodes on different native builds cannot disagree on a signature.
+- **The cost is speed.** WASM verification is several times slower than native: on an M3 Pro, ML-DSA-65 verifies in about 250 µs against 66 µs native. The weights measure the WASM path. A chain that needs more throughput can add a host function later and re-run the benchmarks.
+
 ### Adding a scheme
 
 Any scheme whose verification runs in the runtime (`no_std` Rust) fits. Addresses, envelopes, storage and the precompile ABIs stay as they are; the changes are all in [`pq-signatures`](primitives/pq-signatures) plus the weights:
@@ -388,7 +397,9 @@ A PQ transaction can carry from 1 to 8 authorizations, each signed by its author
 
 The template uses bifrost's gas model: `RocksDbWeight`, 160 M gas per second of weight (6,250 ps per gas), a 60 M block gas limit, 146 storage gas per byte and no proof-size gas (`GasLimitPovSizeRatio = 0`, right for a solochain; a parachain sets it).
 
-Set the gas limit to `eth_estimateGas × margin + txExtraGas`, plus `initExtraGas` for a new account's transactions and the gas of each authorization. `eth_estimateGas` runs without the delegations: for a call into code an authorization sets, estimate with a state override of the authority's code. Values depend on the chain's gas configuration: read them from the precompile instead of hard-coding them.
+The template wires its precompiles directly. A precompile set built from precompile-utils' `PrecompileAt` charges one more storage read on every precompile call, to check whether the caller is a contract. On such a chain `ecrecover` costs 11,000 when it recovers a signer (7,000 without Gleipnir), and `verify` and `verifyWithKey` cost 4,000 more than their weight.
+
+Set the gas limit to `eth_estimateGas × margin + txExtraGas`, plus `initExtraGas` for a new account's transactions and the gas of each authorization. `eth_estimateGas` runs without the transaction's authorizations, and the Frontier RPC it builds on ignores a state override there. A call into code that an authorization in the same transaction sets is estimated as a call to an account without code: estimate it once the delegation is in place, or add the delegate code's gas to the limit. Values depend on the chain's gas configuration: read them from the precompile instead of hard-coding them.
 
 ### Weights
 
