@@ -18,6 +18,10 @@
 //!   `{chainId, address, nonce, authority, scheme, signature}` each. The standard
 //!   `authorizationList` would make Ethereum libraries recover an ECDSA signer.
 //!
+//! A block's transaction gets them only if the runtime recorded the address in its signature as its
+//! sender. An ECDSA transaction can have a signature of the same form, but another sender: this
+//! runtime refuses one, but the chain may hold some from before it took PQ transactions.
+//!
 //! The last three come from the extrinsic that carries the transaction, so they are missing when
 //! the node no longer has the block's body.
 //!
@@ -84,9 +88,14 @@ where
 		client: &C,
 		carriers: Carriers<'_, B>,
 		transactions: &[EthereumTransaction],
+		senders: &[H160],
 	) -> Vec<ExtraFields> {
-		let mut fields = Inner::transaction_fields(client, carriers, transactions);
-		if transactions.iter().all(|transaction| pq_sender(transaction).is_none()) {
+		let mut fields = Inner::transaction_fields(client, carriers, transactions, senders);
+		if transactions
+			.iter()
+			.zip(senders)
+			.all(|(tx, from)| pq_scheme(tx, *from).is_none())
+		{
 			return fields;
 		}
 		let (at, extrinsics) = match carriers {
@@ -102,13 +111,13 @@ where
 					.collect()
 			})
 			.unwrap_or_default();
-		add_pq_fields(&mut fields, transactions, carried);
+		add_pq_fields(&mut fields, transactions, senders, carried);
 		fields
 	}
 
-	fn receipt_fields(transaction: &EthereumTransaction) -> ExtraFields {
-		let mut fields = Inner::receipt_fields(transaction);
-		if let Some((_, scheme)) = pq_sender(transaction) {
+	fn receipt_fields(transaction: &EthereumTransaction, sender: H160) -> ExtraFields {
+		let mut fields = Inner::receipt_fields(transaction, sender);
+		if let Some(scheme) = pq_scheme(transaction, sender) {
 			fields.extend(record_fields(scheme));
 		}
 		fields
@@ -121,6 +130,12 @@ where
 		}
 		Ok(authorizations)
 	}
+}
+
+/// The scheme of `transaction`, sent by `sender`, if it is a PQ transaction: one whose signature
+/// names `sender`.
+fn pq_scheme(transaction: &EthereumTransaction, sender: H160) -> Option<PqScheme> {
+	pq_sender(transaction).and_then(|(from, scheme)| (from == sender).then_some(scheme))
 }
 
 /// The authorizations in a request's `pqAuthorizationList`.
@@ -173,10 +188,11 @@ type TransactArguments =
 	(EIP1559Transaction, PqSignature, Option<PqPublicKey>, Vec<PqAuthorization>);
 
 /// Adds to `fields`, one map per transaction, the fields of the PQ transactions among
-/// `transactions`, whose signatures the `carried` calls hold.
+/// `transactions`, sent by `senders`, whose signatures the `carried` calls hold.
 fn add_pq_fields(
 	fields: &mut Vec<ExtraFields>,
 	transactions: &[EthereumTransaction],
+	senders: &[H160],
 	carried: Vec<TransactArguments>,
 ) {
 	let mut signed: BTreeMap<H256, _> = carried
@@ -186,8 +202,8 @@ fn add_pq_fields(
 		})
 		.collect();
 	fields.resize(transactions.len(), ExtraFields::new());
-	for (fields, transaction) in fields.iter_mut().zip(transactions) {
-		let Some((_, scheme)) = pq_sender(transaction) else { continue };
+	for ((fields, transaction), sender) in fields.iter_mut().zip(transactions).zip(senders) {
+		let Some(scheme) = pq_scheme(transaction, *sender) else { continue };
 		fields.extend(record_fields(scheme));
 		let Some((signature, public, authorizations)) = signed.remove(&transaction.hash()) else {
 			continue;
@@ -315,7 +331,11 @@ mod tests {
 			EthereumTransaction::EIP1559(record(0)),
 			EthereumTransaction::EIP1559(record(1)),
 			EthereumTransaction::EIP1559(record(2)),
+			EthereumTransaction::EIP1559(record(3)),
 		];
+		// The last one is an ECDSA transaction whose signature names another account.
+		let sender = H160::repeat_byte(1);
+		let senders = [H160::repeat_byte(9), sender, sender, sender, H160::repeat_byte(9)];
 		let authorization = PqAuthorization {
 			chain_id: 0xbfc,
 			address: H160::repeat_byte(5),
@@ -324,14 +344,14 @@ mod tests {
 			scheme: PqScheme::SlhDsaSha2_192s,
 			signature: PqSignature::truncate_from(vec![9; 16_224]),
 		};
-		// The block carries no call for the last one.
+		// The block carries no call for the last two.
 		let carried = vec![
 			(record(0), signature.clone(), Some(public.clone()), vec![]),
 			(record(1), signature.clone(), None, vec![authorization.clone()]),
 		];
 
 		let mut fields = Vec::new();
-		add_pq_fields(&mut fields, &transactions, carried);
+		add_pq_fields(&mut fields, &transactions, &senders, carried);
 
 		let fields: Vec<_> = fields.into_iter().map(|f| serde_json::to_value(f).unwrap()).collect();
 		let signature = to_hex(&signature, false);
@@ -362,6 +382,7 @@ mod tests {
 			})
 		);
 		assert_eq!(fields[3], json!({ "pqType": "0x50", "pqScheme": "0x1" }));
+		assert_eq!(fields[4], json!({}));
 	}
 
 	#[test]

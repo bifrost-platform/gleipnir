@@ -415,7 +415,7 @@ mod eth_transactions {
 		EIP7702TransactionMessage, TransactionAction, TransactionV3,
 	};
 	use frame_support::{dispatch::GetDispatchInfo, traits::fungible::Mutate};
-	use pallet_evm::{GasWeightMapping, TransactionValidationError};
+	use pallet_evm::{FeelessCallFilter, GasWeightMapping, TransactionValidationError};
 	use pallet_pq_account::PqAccountInfo;
 	use parity_scale_codec::Encode;
 	use pq_signatures::eth::{self, PqAuthorization};
@@ -1157,6 +1157,40 @@ mod eth_transactions {
 				pallet_evm::AccountCodes::<Test>::get(h160(who)),
 				[&[0xef, 0x01, 0x00][..], target.as_bytes()].concat()
 			);
+		});
+	}
+
+	#[test]
+	fn a_feeless_call_pays() {
+		new_test_ext().execute_with(|| {
+			let alice = register_ml(ALICE);
+			let tx = EIP1559Transaction {
+				action: TransactionAction::Call(FEELESS),
+				value: 0.into(),
+				..transfer(ALICE, MlDsa65)
+			};
+			// An ordinary Ethereum transaction may make it for nothing.
+			assert!(<Test as pallet_evm::Config>::FeelessCallFilter::is_feeless(
+				h160(ALICE),
+				Some(FEELESS),
+				&[]
+			));
+
+			let free = EIP1559Transaction { max_fee_per_gas: 0.into(), ..tx.clone() };
+			let call = signed_with(free, ALICE, &alice, None, &[]);
+			let too_low = custom(TransactionValidationError::GasPriceTooLow);
+			assert_eq!(check(&call), Err(too_low));
+			// `pallet_ethereum`'s own checks do not exempt it either.
+			let info = RuntimeCall::from(call.clone()).get_dispatch_info();
+			assert_eq!(call.validate_self_contained(&h160(ALICE), &info, 0), Some(Err(too_low)));
+			assert_eq!(
+				call.pre_dispatch_self_contained(&h160(ALICE), &info, 0),
+				Some(Err(too_low))
+			);
+
+			let before = Balances::free_balance(ALICE);
+			assert_ok!(apply(signed_with(tx, ALICE, &alice, None, &[])));
+			assert_eq!(before - Balances::free_balance(ALICE), (21_000 + ML_EXTRA_GAS) * GAS_PRICE);
 		});
 	}
 

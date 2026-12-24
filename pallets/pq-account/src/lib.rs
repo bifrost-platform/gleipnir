@@ -259,6 +259,8 @@ pub mod pallet {
 		EcdsaFreezeScheduled {
 			at: BlockNumberFor<T>,
 		},
+		/// The scheduled ECDSA freeze will not happen.
+		EcdsaFreezeCancelled,
 	}
 
 	#[pallet::error]
@@ -301,8 +303,8 @@ pub mod pallet {
 		HasCode,
 		/// The ECDSA freeze is in effect: an ECDSA signature authorizes nothing.
 		EcdsaFrozen,
-		/// The ECDSA freeze is already scheduled.
-		FreezeAlreadyScheduled,
+		/// No ECDSA freeze is scheduled.
+		FreezeNotScheduled,
 		/// The freeze block must come after the current block.
 		FreezeNotInFuture,
 		/// One of `FreezeGuardians` has no PQ keys.
@@ -423,7 +425,9 @@ pub mod pallet {
 
 		/// Turns ECDSA off for every account from block `at`, for good: from then on only PQ
 		/// signatures count, and a Legacy account can no longer register keys. Refused unless
-		/// every `FreezeGuardians` account holds PQ keys. There is no call to undo it.
+		/// every `FreezeGuardians` account holds PQ keys. Until it takes effect, another call moves
+		/// it (checking the guardians again) and `cancel_ecdsa_freeze` drops it; after that, no
+		/// call undoes it.
 		#[pallet::call_index(5)]
 		#[pallet::weight(
 			<T as Config>::WeightInfo::freeze_ecdsa(T::FreezeGuardians::get().len() as u32)
@@ -431,6 +435,18 @@ pub mod pallet {
 		pub fn freeze_ecdsa(origin: OriginFor<T>, at: BlockNumberFor<T>) -> DispatchResult {
 			T::GovernanceOrigin::ensure_origin(origin)?;
 			Self::do_freeze_ecdsa(at, &T::FreezeGuardians::get())
+		}
+
+		/// Drops the scheduled ECDSA freeze. Refused once it is in effect.
+		#[pallet::call_index(6)]
+		// One read and one write, as `freeze_ecdsa` without guardians.
+		#[pallet::weight(<T as Config>::WeightInfo::freeze_ecdsa(0))]
+		pub fn cancel_ecdsa_freeze(origin: OriginFor<T>) -> DispatchResult {
+			T::GovernanceOrigin::ensure_origin(origin)?;
+			ensure!(!Self::ecdsa_frozen(), Error::<T>::EcdsaFrozen);
+			ensure!(EcdsaFreezeAt::<T>::take().is_some(), Error::<T>::FreezeNotScheduled);
+			Self::deposit_event(Event::EcdsaFreezeCancelled);
+			Ok(())
 		}
 	}
 
@@ -636,7 +652,7 @@ pub mod pallet {
 			at: BlockNumberFor<T>,
 			guardians: &[T::AccountId],
 		) -> DispatchResult {
-			ensure!(EcdsaFreezeAt::<T>::get().is_none(), Error::<T>::FreezeAlreadyScheduled);
+			ensure!(!Self::ecdsa_frozen(), Error::<T>::EcdsaFrozen);
 			ensure!(at > frame_system::Pallet::<T>::block_number(), Error::<T>::FreezeNotInFuture);
 			ensure!(
 				guardians.iter().all(PqAccountOf::<T>::contains_key),

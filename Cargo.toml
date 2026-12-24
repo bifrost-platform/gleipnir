@@ -14,7 +14,7 @@ resolver = "2"
 
 [workspace.package]
 authors = ["bifrost-platform"]
-version = "0.2.1"
+version = "0.3.0"
 edition = "2021"
 license = "Apache-2.0"
 repository = "https://github.com/bifrost-platform/gleipnir"

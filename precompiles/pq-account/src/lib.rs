@@ -23,6 +23,7 @@ mod tests;
 use frame_support::{
 	dispatch::{GetDispatchInfo, PostDispatchInfo},
 	pallet_prelude::{Decode, Encode},
+	traits::Contains,
 };
 use pallet_evm::{AddressMapping, GasWeightMapping, Precompile, PrecompileResult};
 use pallet_evm_precompile_simple::ECRecover;
@@ -51,13 +52,19 @@ where
 	<Runtime as pallet_evm::Config>::AddressMapping: AddressMapping<Runtime::AccountId>,
 {
 	/// First registration (Legacy account → Hybrid), authorized by the transaction's ECDSA
-	/// signature.
+	/// signature. Refused for an account with code: its EIP-7702 delegate is then the caller too,
+	/// and could register a key of its own, which outlives the delegation. The other key changes
+	/// need a signature by one of the account's keys.
 	#[precompile::public("registerKeys((uint8,uint8,bytes,bytes)[])")]
 	fn register_keys(
 		handle: &mut impl PrecompileHandle,
 		keys: BoundedVec<KeyInput, ConstU32<MAX_PQ_KEYS>>,
 	) -> EvmResult {
 		let who = Self::eoa_caller(handle)?;
+		handle.record_cost(RuntimeHelper::<Runtime>::db_read_gas_cost())?;
+		if <Runtime as pallet_pq_account::Config>::HasCode::contains(&who) {
+			return Err(revert("PqAccount: HasCode"));
+		}
 		let keys = Vec::from(keys)
 			.into_iter()
 			.map(|(scheme, role, public, pop_sig)| Self::new_key(scheme, role, public, pop_sig))
@@ -189,14 +196,15 @@ where
 		Ok(<Runtime::AddressMapping as AddressMapping<Runtime::AccountId>>::into_account_id(caller))
 	}
 
-	/// Checks the gas for `weight`, runs `op`, then records its storage growth and the gas.
-	/// A failure reverts the EVM call, which rolls back `op`'s storage writes.
+	/// Records the gas for `weight`, runs `op`, then records its storage growth. A failure reverts
+	/// the EVM call, which rolls back `op`'s storage writes.
 	fn execute(
 		handle: &mut impl PrecompileHandle,
 		weight: frame_support::weights::Weight,
 		op: impl FnOnce() -> Result<u64, DispatchError>,
 	) -> EvmResult {
 		RuntimeHelper::<Runtime>::record_external_cost(handle, weight, 0)?;
+		handle.record_cost(Runtime::GasWeightMapping::weight_to_gas(weight))?;
 		let growth = op().map_err(|e| match e {
 			// Name the pallet error, e.g. "PqAccount: InvalidAuthSignature".
 			DispatchError::Module(ModuleError { message: Some(name), .. }) =>
@@ -204,7 +212,6 @@ where
 			e => revert(alloc::format!("PqAccount: {e:?}")),
 		})?;
 		handle.record_external_cost(None, None, Some(growth))?;
-		handle.record_cost(Runtime::GasWeightMapping::weight_to_gas(weight))?;
 		Ok(())
 	}
 

@@ -329,18 +329,19 @@ The account's transactions carry `publicKey` until one of them creates it: in `V
 |--|--|--|
 | Who | the account, with an `authSig` by any of its keys | `GovernanceOrigin` (root) |
 | Scope | that account | every account, from block `at` |
-| Refused when | the account has no PQ keys, or has EVM code (an EIP-7702 delegation: undelegate first) | `at` is not in the future, a freeze is already scheduled, or a `FreezeGuardians` account has no PQ keys |
-| Undo | none | none (a runtime upgrade can) |
+| Refused when | the account has no PQ keys, or has EVM code (an EIP-7702 delegation: undelegate first) | `at` is not in the future, a freeze is in effect, or a `FreezeGuardians` account has no PQ keys |
+| Undo | none | until block `at`: call it again to move it, or `cancel_ecdsa_freeze`. After that, none (a runtime upgrade can) |
 
 A blocked account's ECDSA-signed Substrate transactions (`CheckEcdsaSigner`, "Invalid signing address") and Ethereum transactions are refused, as is any Ethereum transaction carrying an EIP-7702 authorization it signed ("invalid sender"). `ecrecover` (`GatedECRecover`) returns nothing for its signatures, as for an invalid one, so contracts reject them: a forged `permit` moves nothing. Once the freeze is in effect, a Legacy account can no longer register keys either, since an ECDSA signature then proves nothing.
 
 Before scheduling the freeze:
 
 - **Accounts without PQ keys are locked** until the chain offers a recovery path (for example a proof of the wallet's seed); none is included here.
+- **`EVM.call` must not be open to accounts.** `pallet_evm`'s `call`, `create` and `create2` apply EIP-7702 authorizations without checking the switch-off. Set `CallOrigin = EnsureAddressRoot<AccountId>` (or `EnsureAddressNever`), as the template does.
 - **The chain's own ECDSA checks are not covered.** Pallets that verify ECDSA signatures themselves (relayer or oracle messages, for example) keep accepting them until they move to PQ signatures.
 - **Contracts that rely on `ecrecover`** stop accepting signatures: multisig wallets, `permit`, off-chain orders. They need `verify` instead.
 - **Existing EIP-7702 delegations stay**, and their code keeps running when called.
-- **Keep the guardians' PQ keys until the freeze block.** `FreezeGuardians` is checked only when the freeze is scheduled: hand the sudo key or a governance seat to an account without PQ keys in between, and after the freeze it can sign nothing, not even the runtime upgrade that would undo it.
+- **Keep the guardians' PQ keys until the freeze block.** `FreezeGuardians` is checked only when the freeze is scheduled or moved: hand the sudo key or a governance seat to an account without PQ keys in between, and after the freeze it can sign nothing, not even the runtime upgrade that would undo it.
 - **Custodians and exchanges** must register keys for every address they keep, or move funds to PQ accounts.
 
 ### Ethereum envelope and block record
@@ -419,11 +420,12 @@ cargo build --release -p pq-template-node --features runtime-benchmarks
 ## Security
 
 - **Review status.** Neither this code nor the PQ implementations it uses have been audited.
-- **Sender recovery.** A PQ transaction's record carries no ECDSA signature. Tools that `ecrecover` the sender from `v`, `r`, `s` get no address or a wrong one. Use `from` as the RPC returns it, or read it from `r`.
+- **Sender recovery.** A PQ transaction's record carries no ECDSA signature. Tools that `ecrecover` the sender from `v`, `r`, `s` get no address or a wrong one. Use `from` as the RPC returns it. Do not read it from `r` alone: anyone can make an ECDSA transaction whose `r` has the same form and names another account, and a chain that did not take PQ transactions yet accepts it. It is a PQ transaction only if `r` names `from`; the RPC adds the `pq*` fields under that rule.
 - **Replay in contracts.** The `pq-account/msg/v1` prefix keeps contract signatures apart from transaction signatures, but binds them to no chain or contract. Put the chain ID, the contract's address and a nonce into `hash`. An EIP-712 digest does.
 - **Recovery keys.** If an account has no Recovery key and governance disables its only Routine scheme, the account can no longer change its keys. Register a Recovery key of a different scheme.
-- **Key changes from the EVM** require `msg.sender == tx.origin` and refuse `DELEGATECALL`, so a contract cannot change its caller's keys.
-- **Spam.** Cheap checks (lengths, key, nonce, balance) run before the signature is verified. An EIP-7702 transaction's authorizations are recovered only when there are at most 255 of them, its fee is at least the base fee and its sender can pay its gas limit; a refused one still costs a node up to 255 signer recoveries, as a geth pool spends on any EIP-7702 transaction.
+- **Key changes from the EVM** require `msg.sender == tx.origin` and refuse `DELEGATECALL`, so a contract cannot change its caller's keys. An EIP-7702 delegate runs as the account itself, so `registerKeys` also refuses an account with code (register with the `register_pq_keys` extrinsic, or undelegate first); the other changes need an `authSig`.
+- **Fees.** A PQ transaction always pays: a call the runtime's `FeelessCallFilter` rules feeless is charged like any other.
+- **Spam.** Cheap checks (lengths, key, nonce, balance, base fee) run before the signature is verified. An EIP-7702 transaction's authorizations are recovered only when there are at most 255 of them, its fee is at least the base fee and its sender can pay its gas limit; a refused one still costs a node up to 255 signer recoveries, as a geth pool spends on any EIP-7702 transaction.
 - **EIP-7702.** A transaction carrying an authorization by a blocked account is refused whole. EIP-7702 would skip just that authorization, which needs a change to the EVM. A PQ transaction's authorizations are checked in the pool only for their shape (at most 8, signature lengths, gas, fee); their signatures are verified when it is applied, at the sender's cost, so they cost a node nothing to refuse.
 - **Reporting.** Report vulnerabilities privately, as [SECURITY.md](SECURITY.md) explains.
 
@@ -441,7 +443,7 @@ A node using these crates must take polkadot-sdk and Frontier from the same sour
 All crates share one version. Take them from the same git tag:
 
 ```toml
-pallet-pq-account = { git = "https://github.com/bifrost-platform/gleipnir", tag = "v0.2.1", default-features = false }
+pallet-pq-account = { git = "https://github.com/bifrost-platform/gleipnir", tag = "v0.3.0", default-features = false }
 ```
 
 Before 1.0, a minor release (0.1 → 0.2) may break the API, storage or signed formats, or move to a new polkadot-sdk release. A patch release (0.1.0 → 0.1.1) does not.

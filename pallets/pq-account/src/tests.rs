@@ -451,6 +451,35 @@ fn delegated_account_cannot_disable_ecdsa() {
 }
 
 #[test]
+fn a_scheduled_freeze_can_be_moved_and_cancelled() {
+	new_test_ext().execute_with(|| {
+		let cancel = || PqAccount::cancel_ecdsa_freeze(RuntimeOrigin::root());
+		assert_noop!(cancel(), Error::<Test>::FreezeNotScheduled);
+		assert_ok!(PqAccount::freeze_ecdsa(RuntimeOrigin::root(), 10));
+
+		// Moving it checks the guardians as they are now.
+		Guardians::set(vec![ALICE]);
+		assert_noop!(
+			PqAccount::freeze_ecdsa(RuntimeOrigin::root(), 20),
+			Error::<Test>::GuardianWithoutPqKeys
+		);
+		Guardians::set(vec![]);
+		assert_ok!(PqAccount::freeze_ecdsa(RuntimeOrigin::root(), 20));
+		System::set_block_number(10);
+		assert!(!PqAccount::ecdsa_frozen());
+
+		assert_noop!(
+			PqAccount::cancel_ecdsa_freeze(RuntimeOrigin::signed(ALICE)),
+			DispatchError::BadOrigin
+		);
+		assert_ok!(cancel());
+		System::assert_last_event(Event::EcdsaFreezeCancelled.into());
+		System::set_block_number(20);
+		assert!(!PqAccount::ecdsa_frozen());
+	});
+}
+
+#[test]
 fn freeze_blocks_every_account_from_its_block() {
 	new_test_ext().execute_with(|| {
 		let key = TestKey::ml(1);
@@ -473,10 +502,6 @@ fn freeze_blocks_every_account_from_its_block() {
 		assert_ok!(PqAccount::freeze_ecdsa(RuntimeOrigin::root(), 10));
 		System::assert_last_event(Event::EcdsaFreezeScheduled { at: 10 }.into());
 		assert_eq!(EcdsaFreezeAt::<Test>::get(), Some(10));
-		assert_noop!(
-			PqAccount::freeze_ecdsa(RuntimeOrigin::root(), 20),
-			Error::<Test>::FreezeAlreadyScheduled
-		);
 
 		System::set_block_number(9);
 		assert!(!PqAccount::ecdsa_frozen());
@@ -488,6 +513,15 @@ fn freeze_blocks_every_account_from_its_block() {
 		// A Legacy account can no longer register: its ECDSA signature may be forged.
 		assert_noop!(
 			register(BOB, vec![new_key(BOB, &TestKey::ml(2), Routine)]),
+			Error::<Test>::EcdsaFrozen
+		);
+		// It can no longer be moved or dropped.
+		assert_noop!(
+			PqAccount::freeze_ecdsa(RuntimeOrigin::root(), 20),
+			Error::<Test>::EcdsaFrozen
+		);
+		assert_noop!(
+			PqAccount::cancel_ecdsa_freeze(RuntimeOrigin::root()),
 			Error::<Test>::EcdsaFrozen
 		);
 		// PQ-authorized key changes still work.

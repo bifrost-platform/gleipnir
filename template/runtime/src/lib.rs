@@ -55,7 +55,7 @@ use fp_account::EthereumSignature;
 use fp_rpc::TransactionStatus;
 use pallet_ethereum::{Call::transact, PostLogContent, Transaction as EthereumTransaction};
 use pallet_evm::{
-	Account as EVMAccount, EnsureAccountId20, FeeCalculator, FeelessCallFilter,
+	Account as EVMAccount, EnsureAddressNever, EnsureAddressRoot, FeeCalculator, FeelessCallFilter,
 	IdentityAddressMapping, Runner,
 };
 
@@ -392,8 +392,10 @@ impl pallet_evm::Config for Runtime {
 	type GasWeightMapping = pallet_evm::FixedGasWeightMapping<Self>;
 	type WeightPerGas = WeightPerGas;
 	type BlockHashMapping = pallet_ethereum::EthereumBlockHashMapping<Self>;
-	type CallOrigin = EnsureAccountId20;
-	type WithdrawOrigin = EnsureAccountId20;
+	// Not open to accounts: `EVM.call` applies EIP-7702 authorizations without the ECDSA
+	// switch-off's check, which only Ethereum transactions go through.
+	type CallOrigin = EnsureAddressRoot<AccountId>;
+	type WithdrawOrigin = EnsureAddressNever<AccountId>;
 	type AddressMapping = IdentityAddressMapping;
 	type Currency = Balances;
 	type PrecompilesType = FrontierPrecompiles<Self>;

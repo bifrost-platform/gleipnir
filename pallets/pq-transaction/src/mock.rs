@@ -10,8 +10,8 @@ use frame_support::{
 	weights::Weight,
 };
 use frame_system::EnsureRoot;
-use pallet_evm::{FeeCalculator, IdentityAddressMapping};
-use sp_core::U256;
+use pallet_evm::{FeeCalculator, FeelessCallFilter, IdentityAddressMapping};
+use sp_core::{H160, U256};
 use sp_runtime::BuildStorage;
 
 pub type AccountId = AccountId20;
@@ -59,6 +59,25 @@ impl pallet_timestamp::Config for Test {
 	type WeightInfo = ();
 }
 
+/// Calls to it are feeless.
+pub const FEELESS: H160 = H160::repeat_byte(0xfe);
+
+pub struct FeelessTarget;
+impl FeelessCallFilter for FeelessTarget {
+	fn is_zero_balance_callable(
+		caller: H160,
+		target: Option<H160>,
+		input: &[u8],
+		_: U256,
+		_: U256,
+	) -> bool {
+		Self::is_feeless(caller, target, input)
+	}
+	fn is_feeless(_: H160, target: Option<H160>, _: &[u8]) -> bool {
+		target == Some(FEELESS)
+	}
+}
+
 pub struct GasPrice;
 impl FeeCalculator for GasPrice {
 	fn min_gas_price() -> (U256, Weight) {
@@ -97,7 +116,7 @@ impl pallet_evm::Config for Test {
 	type GasLimitStorageGrowthRatio = ConstU64<146>;
 	type CreateOriginFilter = ();
 	type CreateInnerOriginFilter = ();
-	type FeelessCallFilter = ();
+	type FeelessCallFilter = FeelessTarget;
 	type Timestamp = Timestamp;
 	type WeightInfo = ();
 }

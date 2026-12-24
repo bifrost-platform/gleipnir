@@ -1,8 +1,11 @@
 use crate::{GatedECRecover, PqAccountPrecompile, PqAccountPrecompileCall};
 use fp_account::AccountId20;
 use fp_evm::{Context, Precompile, PrecompileFailure};
-use frame_support::{assert_ok, construct_runtime, derive_impl, parameter_types, traits::ConstU64};
-use pallet_evm::IdentityAddressMapping;
+use frame_support::{
+	assert_ok, construct_runtime, derive_impl, parameter_types,
+	traits::{ConstU64, Contains},
+};
+use pallet_evm::{GasWeightMapping, IdentityAddressMapping};
 use pallet_pq_account::{PqAccountOf, PqPublicKeyOf};
 use pq_signatures::{testing::TestKey, PqScheme};
 use precompile_utils::testing::{decode_revert_message, Alice, MockHandle};
@@ -74,12 +77,23 @@ impl pallet_evm::Config for Test {
 	type WeightInfo = ();
 }
 
+parameter_types! {
+	pub static Delegated: bool = false;
+}
+
+pub struct HasCode;
+impl Contains<AccountId20> for HasCode {
+	fn contains(_: &AccountId20) -> bool {
+		Delegated::get()
+	}
+}
+
 impl pallet_pq_account::Config for Test {
 	type Currency = Balances;
 	type OnStorageCharge = ();
 	type StorageFeePerByte = ConstU64<0>;
 	type GovernanceOrigin = frame_system::EnsureRoot<AccountId20>;
-	type HasCode = frame_support::traits::Nothing;
+	type HasCode = HasCode;
 	type FreezeGuardians = ();
 	type WeightInfo = ();
 }
@@ -134,6 +148,42 @@ fn a_pallet_error_reverts_with_its_name() {
 				assert_eq!(decode_revert_message(&output), b"PqAccount: AlreadyRegistered"),
 			other => panic!("expected a revert, got {other:?}"),
 		}
+	});
+}
+
+#[test]
+fn a_delegated_account_cannot_register_from_the_evm() {
+	new_test_ext().execute_with(|| {
+		let precompile = H160::from_low_u64_be(0x0A00);
+		Delegated::set(true);
+		match register_keys_at(precompile) {
+			Err(PrecompileFailure::Revert { output, .. }) =>
+				assert_eq!(decode_revert_message(&output), b"PqAccount: HasCode"),
+			other => panic!("expected a revert, got {other:?}"),
+		}
+		assert!(PqAccountOf::<Test>::get(AccountId20::from(H160::from(Alice))).is_none());
+		Delegated::set(false);
+		register_keys_at(precompile).expect("undelegated");
+	});
+}
+
+#[test]
+fn a_failed_key_change_costs_its_gas() {
+	new_test_ext().execute_with(|| {
+		let precompile = H160::from_low_u64_be(0x0A00);
+		let key = TestKey::ml(1);
+		let mut handle = MockHandle::new(
+			precompile,
+			Context { address: precompile, caller: Alice.into(), apparent_value: U256::zero() },
+		);
+		handle.input = PqAccountPrecompileCall::<Test>::register_keys {
+			keys: vec![(1, 0, key.public().into(), key.sign(b"not the message").into())].into(),
+		}
+		.into();
+		assert!(<PqAccountPrecompile<Test> as Precompile>::execute(&mut handle).is_err());
+		let verify = <() as pallet_pq_account::WeightInfo>::verify_pq_signature(0);
+		let gas = <Test as pallet_evm::Config>::GasWeightMapping::weight_to_gas(verify);
+		assert!(handle.gas_used >= gas, "{} < {gas}", handle.gas_used);
 	});
 }
 

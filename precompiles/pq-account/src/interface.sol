@@ -45,6 +45,8 @@ interface PqAccount {
     }
 
     /// @dev First registration for an account with no PQ keys. Needs at least one Routine key.
+    ///      Refused for an account with code (an EIP-7702 delegation), whose delegate could
+    ///      otherwise register a key of its own: undelegate first.
     function registerKeys(NewKey[] calldata keys) external;
 
     /// @dev Adds a key, or replaces the caller's key of the same scheme.

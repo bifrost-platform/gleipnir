@@ -73,6 +73,10 @@ pub const SIGNATURE_GAS_PER_BYTE: u64 = 16;
 /// The authorizations a [`Call::transact`] carries.
 pub type Authorizations = BoundedVec<PqAuthorization, ConstU32<MAX_PQ_AUTHORIZATIONS>>;
 
+/// A PQ transaction pays even for a call the runtime's `FeelessCallFilter` rules feeless: its
+/// signature check and a new account's key storage are never free.
+const MUST_PAY: bool = true;
+
 #[frame_support::pallet]
 pub mod pallet {
 	use super::*;
@@ -162,6 +166,7 @@ pub mod pallet {
 					&authorizations,
 				)),
 				authorities,
+				MUST_PAY,
 			)
 		}
 	}
@@ -387,21 +392,19 @@ pub mod pallet {
 			if account.balance < cost {
 				return Err(InvalidTransaction::Payment.into());
 			}
+			// `pallet_ethereum` checks it too, but only after the signature.
+			if transaction.max_fee_per_gas <
+				<T as pallet_evm::Config>::FeeCalculator::min_gas_price().0
+			{
+				return Err(InvalidTransaction::Custom(
+					TransactionValidationError::GasPriceTooLow as u8,
+				)
+				.into());
+			}
 			if !authorizations.is_empty() {
 				// As in EIP-7702, where a transaction with authorizations has a destination.
 				if transaction.action == TransactionAction::Create {
 					return Err(InvalidTransaction::Call.into());
-				}
-				// `pallet_ethereum` sees no authorizations in the record, so it may take the call
-				// for a feeless one and skip the base fee; the EVM then charges the fee, which
-				// must not be zero.
-				if transaction.max_fee_per_gas <
-					<T as pallet_evm::Config>::FeeCalculator::min_gas_price().0
-				{
-					return Err(InvalidTransaction::Custom(
-						TransactionValidationError::GasPriceTooLow as u8,
-					)
-					.into());
 				}
 				// The gas pays for the scheme's signature length.
 				if authorizations.iter().any(|a| a.signature.len() != a.scheme.signature_len()) {
@@ -481,6 +484,7 @@ where
 				*origin,
 				&transaction,
 				&config,
+				MUST_PAY,
 			)
 		}))
 	}
@@ -503,6 +507,7 @@ where
 						*origin,
 						&transaction,
 						&config,
+						MUST_PAY,
 					)
 				}),
 		)
